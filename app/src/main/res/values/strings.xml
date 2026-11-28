@@ -62,4 +62,5 @@
     <string name="frame_crop">Обрезать</string>
     <string name="frame_stretch">Растянуть</string>
     <string name="frame_button">Кадр</string>
+    <string name="end_of_episode">Конец серии</string>
 </resources>

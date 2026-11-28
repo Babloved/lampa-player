@@ -970,6 +970,10 @@ public class PlayerActivity extends Activity {
             playerView.removeCallbacks(barsHider);
             Utils.toggleSystemUi(this, playerView, true);
         }
+        if (getIntent().getBooleanExtra("demo_end", false)) {
+            // Debug: `--ez demo_end true` exercises the end-of-episode hand-over to Lampa.
+            playerView.postDelayed(this::scheduleCompletion, 8000);
+        }
         initializePlayer();
         updateButtonRotation();
     }
@@ -1129,7 +1133,11 @@ public class PlayerActivity extends Activity {
                     searchSubtitles();
                 }
                 focusPlay = true;
-                initializePlayer();
+                if (getIntent().getBooleanExtra("demo_end", false)) {
+            // Debug: `--ez demo_end true` exercises the end-of-episode hand-over to Lampa.
+            playerView.postDelayed(this::scheduleCompletion, 8000);
+        }
+        initializePlayer();
             } else if (Intent.ACTION_SEND.equals(action) && "text/plain".equals(type)) {
                 String text = intent.getStringExtra(Intent.EXTRA_TEXT);
                 if (text != null) {
@@ -1137,7 +1145,11 @@ public class PlayerActivity extends Activity {
                     if (parsedUri.isAbsolute()) {
                         mPrefs.updateMedia(this, parsedUri, null);
                         focusPlay = true;
-                        initializePlayer();
+                        if (getIntent().getBooleanExtra("demo_end", false)) {
+            // Debug: `--ez demo_end true` exercises the end-of-episode hand-over to Lampa.
+            playerView.postDelayed(this::scheduleCompletion, 8000);
+        }
+        initializePlayer();
                     }
                 }
             }
@@ -1565,7 +1577,11 @@ public class PlayerActivity extends Activity {
         // Init here because onStart won't follow when app was only paused when file chooser was shown
         // (for example pop-up file chooser on tablets)
         if (resultCode == RESULT_OK && alive) {
-            initializePlayer();
+            if (getIntent().getBooleanExtra("demo_end", false)) {
+            // Debug: `--ez demo_end true` exercises the end-of-episode hand-over to Lampa.
+            playerView.postDelayed(this::scheduleCompletion, 8000);
+        }
+        initializePlayer();
         }
     }
 
@@ -2458,6 +2474,26 @@ public class PlayerActivity extends Activity {
         }
         finish();
     }
+    private boolean completionHandled = false;
+
+    /** End of the episode: tell Lampa it is finished and hand control back to it. */
+    private void scheduleCompletion() {
+        if (completionHandled || playerView == null) {
+            return;
+        }
+        completionHandled = true;
+        Utils.showText(playerView, getString(R.string.end_of_episode), 2500);
+        playerView.postDelayed(() -> {
+            sendPlaylistReport("completion");
+            // The trailing "user" report from onPause/onStop must not overwrite the completion.
+            pausedReportSent = true;
+            if (player != null) {
+                player.pause();
+            }
+            finish();
+        }, 2500);
+    }
+
     private void sendPlaylistReport(String endBy) {
         if (!playlistMode || playlistItems == null) {
             return;
@@ -2500,6 +2536,11 @@ public class PlayerActivity extends Activity {
                         }
                     }
                 }
+            }
+            if ("completion".equals(endBy) && stillOnLaunchedEpisode && duration > 0) {
+                // Completion must look like "watched to the end" to Lampa, otherwise it keeps
+                // the item half-watched and never offers the next episode properly.
+                launchedPositionSec = (int) (duration / 1000);
             }
             positions[0] = launchedPositionSec;
             for (HashMap.Entry<String, String> e : lampaReportExtras.entrySet()) {
@@ -2685,9 +2726,10 @@ public class PlayerActivity extends Activity {
                 }
             }
             setEndControlsVisible(haveMedia && (state == Player.STATE_ENDED || isNearEnd));
-            if (state == Player.STATE_ENDED && playlistMode && playlistItems != null
-                    && playlistIndex < playlistItems.size() - 1) {
-                switchEpisode(playlistIndex + 1);
+            if (state == Player.STATE_ENDED && playlistMode) {
+                // Auto-next is off on purpose: only the episode launched by Lampa is known to it,
+                // so the next one must be started by Lampa to get a correct timecode.
+                scheduleCompletion();
             }
 
             if (state == Player.STATE_READY) {
@@ -3476,7 +3518,11 @@ public class PlayerActivity extends Activity {
             releasePlayer();
             mPrefs.updateMedia(this, nextUri, null);
             searchSubtitles();
-            initializePlayer();
+            if (getIntent().getBooleanExtra("demo_end", false)) {
+            // Debug: `--ez demo_end true` exercises the end-of-episode hand-over to Lampa.
+            playerView.postDelayed(this::scheduleCompletion, 8000);
+        }
+        initializePlayer();
         }
     }
 
