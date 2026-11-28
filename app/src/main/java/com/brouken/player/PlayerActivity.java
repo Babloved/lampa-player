@@ -2226,8 +2226,15 @@ public class PlayerActivity extends Activity {
             if (playerView == null) {
                 return;
             }
-            if (!controllerVisible || !playerView.isControllerFullyVisible()) {
+            if (!controllerVisible) {
                 hideKnob();
+                return;
+            }
+            if (!playerView.isControllerFullyVisible()) {
+                // Fade-in is still running: keep the loop alive so the marker appears
+                // as soon as the controls are fully on screen.
+                hideKnob();
+                playerView.postOnAnimation(this);
                 return;
             }
             final View knob = playerView.findViewById(R.id.timeline_knob);
@@ -2255,6 +2262,7 @@ public class PlayerActivity extends Activity {
                 knob.setY(lineCenterY + yFix - knob.getHeight() / 2f);
                 marker.setX(knobX - marker.getWidth() / 2f);
                 marker.setY(lineCenterY + yFix - marker.getHeight() / 2f);
+
                 // Selected: circle; otherwise the small rectangle.
                 final View show = controlZone == 1 ? knob : marker;
                 final View other = controlZone == 1 ? marker : knob;
