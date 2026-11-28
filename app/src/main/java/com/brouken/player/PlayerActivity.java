@@ -745,6 +745,17 @@ public class PlayerActivity extends Activity {
         findViewById(R.id.exo_bottom_bar).setOnTouchListener((v, event) -> true);
         //titleView.setOnTouchListener((v, event) -> true);
 
+        // Small frame button (top-right): Fit -> Crop -> Stretch.
+        final ImageButton frameButton = findViewById(R.id.button_frame);
+        if (frameButton != null) {
+            updateFrameButtonIcon(frameButton);
+            frameButton.setOnClickListener(v -> {
+                cycleResizeMode();
+                updateFrameButtonIcon(frameButton);
+                resetIdleHide();
+            });
+        }
+
         playerListener = new PlayerListener();
 
         mBrightnessControl = new BrightnessControl(this);
@@ -1324,9 +1335,10 @@ public class PlayerActivity extends Activity {
             }
             if (audioKeyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
                 // Deterministic downward walk: play/pause -> timeline -> episode row -> audio tracks.
-                final int maxZone = audioTracksRow != null ? 2 : 1;
+                final int maxZone = findViewById(R.id.button_frame) != null
+                        ? (audioTracksRow != null ? 3 : 2) : (audioTracksRow != null ? 2 : 1);
                 controlZone = Math.min(Math.max(controlZone, 0) + 1, maxZone);
-                if (controlZone >= 2) {
+                if (controlZone == 2) {
                     audioZoneIndex = 0;
                 }
                 applyControlZone(episodesExist);
@@ -2096,6 +2108,42 @@ public class PlayerActivity extends Activity {
             }
         }
     };
+    private void cycleResizeMode() {
+        if (playerView == null) {
+            return;
+        }
+        playerView.setScale(1.f);
+        final int current = playerView.getResizeMode();
+        final int next;
+        final int textRes;
+        if (current == AspectRatioFrameLayout.RESIZE_MODE_ZOOM) {
+            next = AspectRatioFrameLayout.RESIZE_MODE_FILL;
+            textRes = R.string.frame_stretch;
+        } else if (current == AspectRatioFrameLayout.RESIZE_MODE_FILL) {
+            next = AspectRatioFrameLayout.RESIZE_MODE_FIT;
+            textRes = R.string.frame_fit;
+        } else {
+            next = AspectRatioFrameLayout.RESIZE_MODE_ZOOM;
+            textRes = R.string.frame_crop;
+        }
+        playerView.setResizeMode(next);
+        mPrefs.resizeMode = next;
+        Utils.showText(playerView, getString(textRes));
+    }
+
+    private void updateFrameButtonIcon(ImageButton frameButton) {
+        if (frameButton == null || playerView == null) {
+            return;
+        }
+        final int mode = playerView.getResizeMode();
+        if (mode == AspectRatioFrameLayout.RESIZE_MODE_ZOOM) {
+            frameButton.setImageResource(R.drawable.ic_fit_screen_24dp);
+        } else if (mode == AspectRatioFrameLayout.RESIZE_MODE_FILL) {
+            frameButton.setImageResource(R.drawable.ic_stretch_24dp);
+        } else {
+            frameButton.setImageResource(R.drawable.ic_aspect_ratio_24dp);
+        }
+    }
     private void applyControlZone(boolean episodesExist) {
         playerView.setControllerShowTimeoutMs(-1);
         final View playPause = findViewById(R.id.exo_play_pause);
@@ -2115,8 +2163,13 @@ public class PlayerActivity extends Activity {
             timeBar.setScrubberColor(android.graphics.Color.TRANSPARENT);
         }
         startKnobFrames();
+        final ImageButton frameButton = findViewById(R.id.button_frame);
+        if (frameButton != null) {
+            frameButton.setBackgroundResource(controlZone == 3
+                    ? R.drawable.bg_ring_active : R.drawable.bg_ring_idle);
+        }
         if (audioTracksRow != null) {
-            if (controlZone >= 2) {
+            if (controlZone == 2) {
                 populateAudioTracksRow();
                 audioTracksRow.setVisibility(View.VISIBLE);
                 highlightAudioChip(audioZoneIndex);
@@ -2128,7 +2181,9 @@ public class PlayerActivity extends Activity {
             playPause.requestFocus();
         } else if (controlZone == 1 && timeline != null) {
             timeline.requestFocus();
-        } else if (controlZone >= 2 && audioTracksContainer != null
+        } else if (controlZone == 3 && frameButton != null) {
+            frameButton.requestFocus();
+        } else if (controlZone == 2 && audioTracksContainer != null
                 && audioTracksContainer.getChildCount() > audioZoneIndex) {
             audioTracksContainer.getChildAt(audioZoneIndex).requestFocus();
         }
@@ -2229,7 +2284,11 @@ public class PlayerActivity extends Activity {
     private void playZoneAction(boolean episodesExist) {
         if (controlZone == 0) {
             dispatchPlayPause();
-        } else if (controlZone >= 2 && audioTracksContainer != null
+        } else if (controlZone == 3) {
+            cycleResizeMode();
+            final ImageButton frameButton = findViewById(R.id.button_frame);
+            updateFrameButtonIcon(frameButton);
+        } else if (controlZone == 2 && audioTracksContainer != null
                 && audioTracksContainer.getChildCount() > audioZoneIndex) {
             audioTracksContainer.getChildAt(audioZoneIndex).performClick();
         }
