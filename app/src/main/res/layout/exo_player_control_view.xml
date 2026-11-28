@@ -5,7 +5,7 @@
   <FrameLayout android:id="@+id/exo_controls_background"
       android:layout_width="match_parent"
       android:layout_height="match_parent"
-      android:background="@color/exo_black_opacity_70"
+      android:background="@android:color/transparent"
       android:layout_gravity="center"
       android:layoutDirection="ltr">
   </FrameLayout>
@@ -69,10 +69,9 @@
   </FrameLayout>
 
   <!-- Bottom block: timeline, then episode switching, then the audio track list. -->
-  <View android:id="@+id/player_dim"
+  <com.brouken.player.EdgeDimView android:id="@+id/player_dim"
       android:layout_width="match_parent"
       android:layout_height="match_parent"
-      android:background="#99000000"
       android:clickable="false"
       android:focusable="false"
       android:visibility="gone" />
@@ -265,19 +264,19 @@
   <View android:id="@+id/exo_top"
       android:layout_width="match_parent"
       android:layout_height="0dp"
-      android:background="@color/exo_black_opacity_70"
+      android:background="@android:color/transparent"
       android:layout_gravity="top" />
 
   <View android:id="@+id/exo_left"
       android:layout_width="0dp"
       android:layout_height="match_parent"
-      android:background="@color/exo_black_opacity_70"
+      android:background="@android:color/transparent"
       android:layout_gravity="left" />
 
   <View android:id="@+id/exo_right"
       android:layout_width="0dp"
       android:layout_height="match_parent"
-      android:background="@color/exo_black_opacity_70"
+      android:background="@android:color/transparent"
       android:layout_gravity="right" />
 
 </merge>
