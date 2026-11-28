@@ -220,6 +220,7 @@ public class PlayerActivity extends Activity {
     private boolean pausedReportSent = false;
     private boolean pendingInitialPlayFocus = true;
     private int controlZone = -1;
+    private boolean lastControllerVisible = false;
     private int audioZoneIndex = 0;
     private int episodeZoneIndex = 1;
     private int timelineBarHeightDefault = -1;
@@ -725,6 +726,21 @@ public class PlayerActivity extends Activity {
 
         exoPlayPause.setOnClickListener(view -> dispatchPlayPause());
 
+        // Touch screens: tapping the timer toggles the audio-track list. Handled in
+        // dispatchTouchEvent by hit-testing, because taps inside the controller are swallowed
+        // by PlayerView before reaching the TextViews.
+
+        // Touch screens: tapping the timeline seeks to that point (drag keeps working as before).
+        if (timeBar != null) {
+            timeBar.setOnTapSeekListener(fraction -> {
+                if (player != null && player.getDuration() > 0) {
+                    player.seekTo((long) (fraction * player.getDuration()));
+                    playerView.showController();
+                    resetIdleHide();
+                }
+            });
+        }
+
         // Prevent double tap actions in controller
         findViewById(R.id.exo_bottom_bar).setOnTouchListener((v, event) -> true);
         //titleView.setOnTouchListener((v, event) -> true);
@@ -840,7 +856,9 @@ public class PlayerActivity extends Activity {
 
                 // https://developer.android.com/training/system-ui/immersive
                 Utils.toggleSystemUi(PlayerActivity.this, playerView, visibility == View.VISIBLE);
-                if (visibility == View.VISIBLE) {
+                final boolean becameVisible = visibility == View.VISIBLE && !lastControllerVisible;
+                lastControllerVisible = visibility == View.VISIBLE;
+                if (becameVisible) {
                     controlZone = 0;
                     // Always start on the episode row, never with the audio list left open.
                     if (audioTracksRow != null) {
@@ -945,6 +963,74 @@ public class PlayerActivity extends Activity {
         updateButtonRotation();
     }
 
+
+    private boolean timerTouchDown = false;
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        // Touch screens: any interaction keeps the controls on screen.
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN
+                || event.getActionMasked() == MotionEvent.ACTION_MOVE) {
+            resetIdleHide();
+        }
+        if (controllerVisible && isInsideTimer(event)) {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                timerTouchDown = true;
+                return true;
+            }
+            if (event.getActionMasked() == MotionEvent.ACTION_UP && timerTouchDown) {
+                timerTouchDown = false;
+                toggleAudioTracksRowForTouch();
+                return true;
+            }
+            if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+                timerTouchDown = false;
+            }
+            return true;
+        }
+        timerTouchDown = false;
+        return super.dispatchTouchEvent(event);
+    }
+
+    /** Hit area of the whole timer text ("05:03 / 57:15"), separator included. */
+    private boolean isInsideTimer(MotionEvent event) {
+        final View position = findViewById(R.id.exo_position);
+        final View duration = findViewById(R.id.exo_duration);
+        if (position == null || position.getVisibility() != View.VISIBLE || position.getWidth() == 0) {
+            return false;
+        }
+        final int[] pos = new int[2];
+        position.getLocationOnScreen(pos);
+        int left = pos[0];
+        int right = pos[0] + position.getWidth();
+        int top = pos[1];
+        int bottom = pos[1] + position.getHeight();
+        if (duration != null && duration.getVisibility() == View.VISIBLE && duration.getWidth() > 0) {
+            final int[] dur = new int[2];
+            duration.getLocationOnScreen(dur);
+            right = Math.max(right, dur[0] + duration.getWidth());
+            top = Math.min(top, dur[1]);
+            bottom = Math.max(bottom, dur[1] + duration.getHeight());
+        }
+        // A little padding makes the target comfortable on a touch panel.
+        final int pad = (int) Utils.dpToPx(8);
+        return event.getRawX() >= left - pad && event.getRawX() <= right + pad
+                && event.getRawY() >= top - pad && event.getRawY() <= bottom + pad;
+    }
+
+    private void toggleAudioTracksRowForTouch() {
+        if (audioTracksRow == null) {
+            return;
+        }
+        if (audioTracksRow.getVisibility() == View.VISIBLE) {
+            controlZone = 1;
+        } else {
+            controlZone = 2;
+            audioZoneIndex = 0;
+        }
+        applyControlZone(playlistMode && playlistItems != null && playlistItems.size() > 1);
+        resetIdleHide();
+    }
 
     public void onResume() {
         super.onResume();

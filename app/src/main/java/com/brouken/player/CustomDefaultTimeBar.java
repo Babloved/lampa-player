@@ -17,6 +17,19 @@ class CustomDefaultTimeBar extends DefaultTimeBar {
     Rect scrubberBar;
     private boolean scrubbing;
     private int scrubbingStartX;
+    private boolean pendingTap;
+    private int pendingTapX;
+
+    /** Touch screens: a plain tap on the bar seeks to the tapped position. */
+    interface OnTapSeekListener {
+        void onTapSeek(float fraction);
+    }
+
+    private OnTapSeekListener tapSeekListener;
+
+    void setOnTapSeekListener(@Nullable OnTapSeekListener listener) {
+        this.tapSeekListener = listener;
+    }
 
     public CustomDefaultTimeBar(Context context) {
         this(context, null);
@@ -45,20 +58,36 @@ class CustomDefaultTimeBar extends DefaultTimeBar {
         }
     }
 
+    private float fractionForX(float x) {
+        final int inner = getWidth() - getPaddingLeft() - getPaddingRight();
+        if (inner <= 0) {
+            return 0f;
+        }
+        return Math.max(0f, Math.min(1f, (x - getPaddingLeft()) / (float) inner));
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent event) {
-        if (event.getAction() == MotionEvent.ACTION_DOWN && scrubberBar != null) {
+        if (event.getAction() == MotionEvent.ACTION_DOWN) {
+            pendingTap = false;
             scrubbing = false;
-            scrubbingStartX = (int)event.getX();
-            final int distanceFromScrubber = Math.abs(scrubberBar.right - scrubbingStartX);
-            if (distanceFromScrubber > Utils.dpToPx(24))
-                return true;
-            else
+            scrubbingStartX = (int) event.getX();
+            if (scrubberBar != null) {
+                final int distanceFromScrubber = Math.abs(scrubberBar.right - scrubbingStartX);
+                if (distanceFromScrubber > Utils.dpToPx(24)) {
+                    // Not on the scrubber: remember it as a candidate tap, so that a simple tap
+                    // can seek and a drag can still start scrubbing.
+                    pendingTap = tapSeekListener != null;
+                    pendingTapX = scrubbingStartX;
+                    return true;
+                }
                 scrubbing = true;
+            }
         }
         if (!scrubbing && event.getAction() == MotionEvent.ACTION_MOVE && scrubberBar != null) {
-            final int distanceFromStart = Math.abs(((int)event.getX()) - scrubbingStartX);
+            final int distanceFromStart = Math.abs(((int) event.getX()) - scrubbingStartX);
             if (distanceFromStart > Utils.dpToPx(6)) {
+                pendingTap = false;
                 scrubbing = true;
                 try {
                     final Method method = DefaultTimeBar.class.getDeclaredMethod("startScrubbing", long.class);
@@ -70,6 +99,16 @@ class CustomDefaultTimeBar extends DefaultTimeBar {
             } else {
                 return true;
             }
+        }
+        if (event.getAction() == MotionEvent.ACTION_UP && pendingTap) {
+            pendingTap = false;
+            if (tapSeekListener != null) {
+                tapSeekListener.onTapSeek(fractionForX(event.getX() > 0 ? event.getX() : pendingTapX));
+            }
+            return true;
+        }
+        if (event.getAction() == MotionEvent.ACTION_CANCEL) {
+            pendingTap = false;
         }
         return super.onTouchEvent(event);
     }
