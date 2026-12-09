@@ -243,6 +243,9 @@ public class PlayerActivity extends Activity {
     /** Download continues after the "allow unknown sources" settings screen. */
     private UpdateChecker.UpdateInfo pendingUpdate;
     private boolean updateDialogVisible;
+    /** The update check is started once per player instance, after playback has actually begun. */
+    private boolean updateCheckStarted;
+    private static final long UPDATE_CHECK_DELAY_MS = 5000L;
     private int episodeZoneIndex = 1;
     private int timelineBarHeightDefault = -1;
     private static final long IDLE_HIDE_MS = 5000L;
@@ -1926,12 +1929,6 @@ public class PlayerActivity extends Activity {
         player.addListener(playerListener);
         player.prepare();
 
-        if (haveMedia) {
-            // Every opened file is a chance to notice a new GitHub release (Lampa starts a new
-            // player instance per episode, so this also runs for the next episode).
-            playerView.post(this::checkForUpdates);
-        }
-
         if (restorePlayState) {
             restorePlayState = false;
             playerView.showController();
@@ -1940,8 +1937,9 @@ public class PlayerActivity extends Activity {
         }
     }
 
-    // GitHub auto-update. The project publishes signed APKs as GitHub releases; the check runs
-    // when a file is opened and offers the new build over the video.
+    // GitHub auto-update. The project publishes signed APKs as GitHub releases; the check runs in
+    // the background a few seconds after the video has started, at most once a day, so it never
+    // delays the beginning of an episode.
 
     private void checkForUpdates() {
         if (updateDialogVisible || isFinishing()) {
@@ -1956,6 +1954,19 @@ public class PlayerActivity extends Activity {
             }
             showUpdateDialog(info, false);
         });
+    }
+
+    private void scheduleUpdateCheck() {
+        if (updateCheckStarted || playerView == null || isFinishing()) {
+            return;
+        }
+        updateCheckStarted = true;
+        // Give the stream a few seconds to settle: the request must never compete with playback.
+        playerView.postDelayed(() -> {
+            if (!isFinishing()) {
+                checkForUpdates();
+            }
+        }, UPDATE_CHECK_DELAY_MS);
     }
 
     private Dialog createPlayerDialog() {
@@ -3365,6 +3376,8 @@ public class PlayerActivity extends Activity {
                 if (playerView != null) {
                     playerView.setCustomErrorMessage(null);
                 }
+                // Check for a new release only once the episode is actually playing.
+                scheduleUpdateCheck();
             }
 
 
