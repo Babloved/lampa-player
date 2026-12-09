@@ -22,6 +22,7 @@ import android.content.UriPermission;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.Icon;
 import android.hardware.display.DisplayManager;
@@ -164,6 +165,8 @@ public class PlayerActivity extends Activity {
     private ImageButton buttonAudioTrack;
     private HorizontalScrollView audioTracksRow;
     private LinearLayout audioTracksContainer;
+    private HorizontalScrollView modeRow;
+    private LinearLayout modeContainer;
     private ImageButton buttonPiP;
     private ImageButton buttonAspectRatio;
     private ImageButton buttonRotation;
@@ -172,6 +175,8 @@ public class PlayerActivity extends Activity {
     private ProgressBar loadingProgressBar;
     private PlayerControlView controlView;
     private CustomDefaultTimeBar timeBar;
+    /** Scratch rect: bounds of the time bar line, in the time bar's own coordinates. */
+    private final Rect timelineBarBounds = new Rect();
 
     private boolean restoreOrientationLock;
     private boolean restorePlayState;
@@ -224,6 +229,16 @@ public class PlayerActivity extends Activity {
     private int controlZone = -1;
     private boolean lastControllerVisible = false;
     private int audioZoneIndex = 0;
+    private int modeZoneIndex = 0;
+    /** Remembers the audio track ("озвучка") chosen for a film or series. */
+    private TrackMemory trackMemory;
+    /** The remembered audio track is applied once per media item, never over a manual choice. */
+    private boolean audioMemoryChecked;
+    /** A remembered audio track was restored for the current media item. */
+    private boolean audioMemoryApplied;
+    /** Download continues after the "allow unknown sources" settings screen. */
+    private UpdateChecker.UpdateInfo pendingUpdate;
+    private boolean updateDialogVisible;
     private int episodeZoneIndex = 1;
     private int timelineBarHeightDefault = -1;
     private static final long IDLE_HIDE_MS = 5000L;
@@ -256,6 +271,7 @@ public class PlayerActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         // Rotate ASAP, before super/inflating to avoid glitches with activity launch animation
         mPrefs = new Prefs(this);
+        trackMemory = new TrackMemory(this);
         Utils.setOrientation(this, mPrefs.orientation);
 
         super.onCreate(savedInstanceState);
@@ -747,10 +763,12 @@ public class PlayerActivity extends Activity {
         findViewById(R.id.exo_bottom_bar).setOnTouchListener((v, event) -> true);
         //titleView.setOnTouchListener((v, event) -> true);
 
-        // Small frame button (top-right): Fit -> Crop -> Stretch.
+        // Small frame button (top-right): Fit -> Crop -> Stretch. The TV reaches the same modes
+        // through the bottom list, so the corner button stays only on touch devices.
         final ImageButton frameButton = findViewById(R.id.button_frame);
         if (frameButton != null) {
             updateFrameButtonIcon(frameButton);
+            frameButton.setVisibility(isTvBox ? View.GONE : View.VISIBLE);
             frameButton.setOnClickListener(v -> {
                 cycleResizeMode();
                 updateFrameButtonIcon(frameButton);
@@ -803,6 +821,10 @@ public class PlayerActivity extends Activity {
         audioTracksRow = playerView.findViewById(R.id.audio_tracks_row);
         audioTracksContainer = playerView.findViewById(R.id.audio_tracks_container);
 
+        // Frame mode list (fit / crop / stretch), one more "down" from the audio track list.
+        modeRow = playerView.findViewById(R.id.mode_row);
+        modeContainer = playerView.findViewById(R.id.mode_container);
+
         // Episode navigation row: shown only for a Just+ playlist (i.e. a Lampa series).
         episodeLabelView = playerView.findViewById(R.id.episode_label);
         episodePrevButton = playerView.findViewById(R.id.episode_prev);
@@ -850,6 +872,9 @@ public class PlayerActivity extends Activity {
                 if (visibility != View.VISIBLE && audioTracksRow != null) {
                     audioTracksRow.setVisibility(View.GONE);
                 }
+                if (visibility != View.VISIBLE && modeRow != null) {
+                    modeRow.setVisibility(View.GONE);
+                }
                 if (visibility != View.VISIBLE) {
                     stopKnobFrames();
                     if (playerView != null) {
@@ -876,6 +901,9 @@ public class PlayerActivity extends Activity {
                     // Always start on the episode row, never with the audio list left open.
                     if (audioTracksRow != null) {
                         audioTracksRow.setVisibility(View.GONE);
+                    }
+                    if (modeRow != null) {
+                        modeRow.setVisibility(View.GONE);
                     }
                     View episodeRowReset = playerView.findViewById(R.id.episode_row);
                     if (episodeRowReset != null) {
@@ -978,6 +1006,10 @@ public class PlayerActivity extends Activity {
         }
         initializePlayer();
         updateButtonRotation();
+        if (getIntent().getBooleanExtra("demo_update", false)) {
+            getIntent().removeExtra("demo_update");
+            playerView.post(this::showDemoUpdate);
+        }
     }
 
 
@@ -1055,6 +1087,13 @@ public class PlayerActivity extends Activity {
         restorePlayStateAllowed = true;
         if (isTvBox && Build.VERSION.SDK_INT >= 31) {
             updateSubtitleStyle(this);
+        }
+        if (pendingUpdate != null) {
+            final UpdateChecker.UpdateInfo info = pendingUpdate;
+            if (UpdateChecker.canInstall(this)) {
+                pendingUpdate = null;
+                startUpdateDownload(info);
+            }
         }
     }
 
@@ -1316,12 +1355,21 @@ public class PlayerActivity extends Activity {
             }
             if (audioKeyCode == KeyEvent.KEYCODE_DPAD_LEFT || audioKeyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
                 final boolean forward = audioKeyCode == KeyEvent.KEYCODE_DPAD_RIGHT;
-                if (controlZone >= 2 && audioTracksContainer != null) {
+                if (controlZone == 2 && audioTracksContainer != null) {
                     audioZoneIndex = Math.max(0, Math.min(audioZoneIndex + (forward ? 1 : -1),
                             audioTracksContainer.getChildCount() - 1));
                     highlightAudioChip(audioZoneIndex);
                     if (audioTracksContainer.getChildCount() > audioZoneIndex) {
                         audioTracksContainer.getChildAt(audioZoneIndex).requestFocus();
+                    }
+                    return true;
+                }
+                if (controlZone == 3 && modeContainer != null) {
+                    modeZoneIndex = Math.max(0, Math.min(modeZoneIndex + (forward ? 1 : -1),
+                            modeContainer.getChildCount() - 1));
+                    highlightModeChip(modeZoneIndex);
+                    if (modeContainer.getChildCount() > modeZoneIndex) {
+                        modeContainer.getChildAt(modeZoneIndex).requestFocus();
                     }
                     return true;
                 }
@@ -1351,12 +1399,12 @@ public class PlayerActivity extends Activity {
                 return true;
             }
             if (audioKeyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
-                // Deterministic downward walk: play/pause -> timeline -> episode row -> audio tracks.
-                final int maxZone = findViewById(R.id.button_frame) != null
-                        ? (audioTracksRow != null ? 3 : 2) : (audioTracksRow != null ? 2 : 1);
-                controlZone = Math.min(Math.max(controlZone, 0) + 1, maxZone);
+                // Deterministic downward walk: play/pause -> timeline -> audio tracks -> frame mode.
+                controlZone = Math.min(Math.max(controlZone, 0) + 1, 3);
                 if (controlZone == 2) {
                     audioZoneIndex = 0;
+                } else if (controlZone == 3) {
+                    modeZoneIndex = currentResizeModeIndex();
                 }
                 applyControlZone(episodesExist);
                 return true;
@@ -1598,6 +1646,8 @@ public class PlayerActivity extends Activity {
     }
 
     public void initializePlayer() {
+        audioMemoryChecked = false;
+        audioMemoryApplied = false;
         if (pendingStartPositionMs > 0) {
             mPrefs.updatePosition(pendingStartPositionMs);
             pendingStartPositionMs = -1;
@@ -1841,7 +1891,9 @@ public class PlayerActivity extends Activity {
             } else {
                 titleView.setText(Utils.getFileName(this, mPrefs.mediaUri));
             }
-            titleView.setVisibility(View.VISIBLE);
+            titleView.setVisibility(
+                    titleView.getText() != null && titleView.getText().length() > 0
+                            ? View.VISIBLE : View.GONE);
 
             updateButtons(true);
 
@@ -1870,12 +1922,175 @@ public class PlayerActivity extends Activity {
         player.addListener(playerListener);
         player.prepare();
 
+        if (haveMedia) {
+            // Every opened file is a chance to notice a new GitHub release (Lampa starts a new
+            // player instance per episode, so this also runs for the next episode).
+            playerView.post(this::checkForUpdates);
+        }
+
         if (restorePlayState) {
             restorePlayState = false;
             playerView.showController();
             playerView.setControllerShowTimeoutMs(PlayerActivity.CONTROLLER_TIMEOUT);
             player.setPlayWhenReady(true);
         }
+    }
+
+    // GitHub auto-update. The project publishes signed APKs as GitHub releases; the check runs
+    // when a file is opened and offers the new build over the video.
+
+    private void checkForUpdates() {
+        if (updateDialogVisible || isFinishing()) {
+            return;
+        }
+        UpdateChecker.checkAsync(info -> {
+            if (info == null || isFinishing()) {
+                return;
+            }
+            if (!UpdateChecker.isNewer(info) || UpdateChecker.isSkipped(this, info)) {
+                return;
+            }
+            showUpdateDialog(info, false);
+        });
+    }
+
+    private void showUpdateDialog(final UpdateChecker.UpdateInfo info, final boolean force) {
+        if (updateDialogVisible || isFinishing()) {
+            return;
+        }
+        updateDialogVisible = true;
+        final StringBuilder message = new StringBuilder();
+        message.append("Установлена версия ").append(UpdateChecker.installedVersion());
+        message.append("\nДоступна версия ").append(info.versionLabel);
+        if (info.notes != null && info.notes.length() > 0) {
+            message.append("\n\n").append(info.notes);
+        }
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Доступно обновление")
+                .setMessage(message)
+                .setPositiveButton("Обновить", (d, w) -> startUpdateDownload(info))
+                .setNegativeButton("Позже", (d, w) -> {
+                    if (!force) {
+                        UpdateChecker.skip(this, info);
+                    }
+                })
+                .create();
+        dialog.setOnCancelListener(d -> {
+            if (!force) {
+                UpdateChecker.skip(this, info);
+            }
+        });
+        dialog.setOnDismissListener(d -> updateDialogVisible = false);
+        dialog.show();
+    }
+
+    private void startUpdateDownload(final UpdateChecker.UpdateInfo info) {
+        if (isFinishing()) {
+            return;
+        }
+        if (!UpdateChecker.canInstall(this)) {
+            // The system installer needs "install unknown apps" for this package; the download
+            // continues automatically when the user comes back from the settings screen.
+            pendingUpdate = info;
+            new AlertDialog.Builder(this)
+                    .setTitle("Нужно разрешение")
+                    .setMessage("Разрешите установку приложений из «Lampa Player», затем вернитесь "
+                            + "в плеер — загрузка обновления начнётся автоматически.")
+                    .setPositiveButton("Открыть настройки",
+                            (d, w) -> UpdateChecker.openUnknownSourcesSettings(this))
+                    .setNegativeButton("Отмена", (d, w) -> pendingUpdate = null)
+                    .show();
+            return;
+        }
+        showDownloadProgress(info);
+    }
+
+    private void showDownloadProgress(final UpdateChecker.UpdateInfo info) {
+        final int pad = Utils.dpToPx(20);
+        final LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(pad, pad / 2, pad, 0);
+        final TextView label = new TextView(this);
+        label.setText("Загрузка… 0 %");
+        final ProgressBar progress = new ProgressBar(
+                this, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setMax(100);
+        final LinearLayout.LayoutParams progressParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        progressParams.topMargin = pad / 3;
+        content.addView(label);
+        content.addView(progress, progressParams);
+
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Обновление до " + info.versionLabel)
+                .setView(content)
+                .setCancelable(false)
+                .create();
+        dialog.show();
+
+        final int[] lastPercent = {-1};
+        new Thread(() -> {
+            try {
+                final File apk = UpdateChecker.download(this, info, (done, total) -> {
+                    if (total <= 0) {
+                        return;
+                    }
+                    final int percent = (int) (done * 100 / total);
+                    if (percent == lastPercent[0]) {
+                        return;
+                    }
+                    lastPercent[0] = percent;
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && dialog.isShowing()) {
+                            progress.setProgress(percent);
+                            label.setText("Загрузка… " + percent + " %");
+                        }
+                    });
+                });
+                runOnUiThread(() -> {
+                    dialog.dismiss();
+                    launchInstaller(apk);
+                });
+            } catch (final Exception e) {
+                runOnUiThread(() -> {
+                    dialog.dismiss();
+                    showUpdateError("Не удалось скачать обновление: " + e.getMessage());
+                });
+            }
+        }, "update-download").start();
+    }
+
+    private void launchInstaller(final File apk) {
+        if (isFinishing()) {
+            return;
+        }
+        try {
+            UpdateChecker.install(this, apk);
+        } catch (Exception e) {
+            showUpdateError("Не удалось запустить установку: " + e.getMessage());
+        }
+    }
+
+    private void showUpdateError(final String text) {
+        if (isFinishing()) {
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Обновление")
+                .setMessage(text)
+                .setPositiveButton("Закрыть", null)
+                .show();
+    }
+
+    /** Debug helper: `--ez demo_update true` opens the update dialog for the latest release. */
+    private void showDemoUpdate() {
+        UpdateChecker.checkAsync(info -> {
+            if (info != null) {
+                showUpdateDialog(info, true);
+            } else if (playerView != null) {
+                Utils.showText(playerView, "Релиз на GitHub не найден");
+            }
+        });
     }
 
     private void savePlayer() {
@@ -2184,11 +2399,6 @@ public class PlayerActivity extends Activity {
             timeBar.setScrubberColor(android.graphics.Color.TRANSPARENT);
         }
         startKnobFrames();
-        final ImageButton frameButton = findViewById(R.id.button_frame);
-        if (frameButton != null) {
-            frameButton.setBackgroundResource(controlZone == 3
-                    ? R.drawable.bg_ring_active : R.drawable.bg_ring_idle);
-        }
         if (audioTracksRow != null) {
             if (controlZone == 2) {
                 populateAudioTracksRow();
@@ -2198,15 +2408,27 @@ public class PlayerActivity extends Activity {
                 audioTracksRow.setVisibility(View.GONE);
             }
         }
+        if (modeRow != null) {
+            if (controlZone == 3) {
+                populateModeRow();
+                modeRow.setVisibility(View.VISIBLE);
+                modeZoneIndex = Math.max(0, Math.min(modeZoneIndex,
+                        modeContainer != null ? modeContainer.getChildCount() - 1 : 0));
+                highlightModeChip(modeZoneIndex);
+            } else {
+                modeRow.setVisibility(View.GONE);
+            }
+        }
         if (controlZone == 0 && playPause != null) {
             playPause.requestFocus();
         } else if (controlZone == 1 && timeline != null) {
             timeline.requestFocus();
-        } else if (controlZone == 3 && frameButton != null) {
-            frameButton.requestFocus();
         } else if (controlZone == 2 && audioTracksContainer != null
                 && audioTracksContainer.getChildCount() > audioZoneIndex) {
             audioTracksContainer.getChildAt(audioZoneIndex).requestFocus();
+        } else if (controlZone == 3 && modeContainer != null
+                && modeContainer.getChildCount() > modeZoneIndex) {
+            modeContainer.getChildAt(modeZoneIndex).requestFocus();
         }
     }
     private void startKnobFrames() {
@@ -2266,23 +2488,24 @@ public class PlayerActivity extends Activity {
             }
             final long duration = player != null ? player.getDuration() : 0;
             final long position = player != null ? Math.max(0, player.getCurrentPosition()) : 0;
-            if (duration <= 0 || bar.getWidth() <= 0) {
+            // The marker must follow the line the time bar actually draws, not the raw padded
+            // width: DefaultTimeBar insets its line by half the largest scrubber size (and draws
+            // it with the configured bar gravity), so the two differ by ~10dp at both ends.
+            timeBar.getBarBounds(timelineBarBounds);
+            if (duration <= 0 || timelineBarBounds.width() <= 0) {
                 knob.setVisibility(View.INVISIBLE);
                 marker.setVisibility(View.INVISIBLE);
             } else {
-                final float fraction = Math.min(1f, position / (float) duration);
-                final int innerWidth = bar.getWidth() - bar.getPaddingLeft() - bar.getPaddingRight();
-                final float knobX = bar.getLeft() + bar.getPaddingLeft() + fraction * innerWidth;
-                final int barHeightPx = getResources().getDimensionPixelSize(
-                        R.dimen.exo_styled_progress_bar_height);
-                // The time bar is drawn vertically centred inside its touch-target box.
-                final float lineCenterY = bar.getTop() + bar.getPaddingTop()
-                        + (bar.getHeight() - bar.getPaddingTop() - bar.getPaddingBottom()) / 2f;
-                final float yFix = 3f * getResources().getDisplayMetrics().density;
-                knob.setX(knobX - knob.getWidth() / 2f);
-                knob.setY(lineCenterY + yFix - knob.getHeight() / 2f);
-                marker.setX(knobX - marker.getWidth() / 2f);
-                marker.setY(lineCenterY + yFix - marker.getHeight() / 2f);
+                // Truncate exactly like DefaultTimeBar does for the played edge of the line.
+                final long playedWidth =
+                        (long) timelineBarBounds.width() * position / duration;
+                final float x = bar.getLeft() + timelineBarBounds.left
+                        + Math.min(playedWidth, timelineBarBounds.width());
+                final float y = bar.getTop() + timelineBarBounds.centerY();
+                knob.setX(x - knob.getWidth() / 2f);
+                knob.setY(y - knob.getHeight() / 2f);
+                marker.setX(x - marker.getWidth() / 2f);
+                marker.setY(y - marker.getHeight() / 2f);
 
                 // Selected: circle; otherwise the small rectangle.
                 final View show = controlZone == 1 ? knob : marker;
@@ -2310,13 +2533,99 @@ public class PlayerActivity extends Activity {
         }
     }
 
+    /** Horizontal frame mode list, reached with one more "down" after the audio track list. */
+    private void populateModeRow() {
+        if (modeContainer == null || playerView == null) {
+            return;
+        }
+        modeContainer.removeAllViews();
+        final float density = getResources().getDisplayMetrics().density;
+        final int[] modes = {
+                AspectRatioFrameLayout.RESIZE_MODE_FIT,
+                AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
+                AspectRatioFrameLayout.RESIZE_MODE_FILL
+        };
+        final int[] labels = {R.string.frame_fit, R.string.frame_crop, R.string.frame_stretch};
+        final int current = playerView.getResizeMode();
+        for (int i = 0; i < modes.length; i++) {
+            final int mode = modes[i];
+            final int chipIndex = i;
+            final TextView chip = new TextView(this);
+            final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            lp.setMarginEnd((int) (8 * density));
+            chip.setLayoutParams(lp);
+            chip.setText(labels[i]);
+            chip.setTextSize(15f);
+            chip.setTextColor(0xFFFFFFFF);
+            chip.setPadding((int) (12 * density), (int) (6 * density),
+                    (int) (12 * density), (int) (6 * density));
+            chip.setBackgroundResource(i == modeZoneIndex
+                    ? R.drawable.bg_frame_active : R.drawable.bg_frame_idle);
+            chip.setFocusable(true);
+            if (mode == current) {
+                chip.setTypeface(null, android.graphics.Typeface.BOLD);
+                chip.setPaintFlags(chip.getPaintFlags()
+                        | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
+            } else {
+                chip.setTypeface(null, android.graphics.Typeface.NORMAL);
+                chip.setPaintFlags(chip.getPaintFlags()
+                        & ~android.graphics.Paint.UNDERLINE_TEXT_FLAG);
+            }
+            chip.setOnFocusChangeListener((v, hasFocus) ->
+                    v.setAlpha(hasFocus ? 1f : 0.85f));
+            chip.setOnClickListener(v -> {
+                modeZoneIndex = chipIndex;
+                applyResizeMode(mode);
+                populateModeRow();
+                highlightModeChip(modeZoneIndex);
+                if (modeContainer.getChildCount() > modeZoneIndex) {
+                    modeContainer.getChildAt(modeZoneIndex).requestFocus();
+                }
+            });
+            modeContainer.addView(chip);
+        }
+    }
+
+    private void highlightModeChip(int index) {
+        if (modeContainer == null) {
+            return;
+        }
+        for (int i = 0; i < modeContainer.getChildCount(); i++) {
+            modeContainer.getChildAt(i).setBackgroundResource(i == index
+                    ? R.drawable.bg_frame_active : R.drawable.bg_frame_idle);
+        }
+    }
+
+    /** Applies the frame mode picked in the list (the touch button cycles through the same modes). */
+    private void applyResizeMode(final int mode) {
+        if (playerView == null) {
+            return;
+        }
+        playerView.setScale(1.f);
+        playerView.setResizeMode(mode);
+        mPrefs.resizeMode = mode;
+        updateFrameButtonIcon(findViewById(R.id.button_frame));
+        resetIdleHide();
+    }
+
+    private int currentResizeModeIndex() {
+        final int mode = playerView != null ? playerView.getResizeMode() : mPrefs.resizeMode;
+        if (mode == AspectRatioFrameLayout.RESIZE_MODE_ZOOM) {
+            return 1;
+        }
+        if (mode == AspectRatioFrameLayout.RESIZE_MODE_FILL) {
+            return 2;
+        }
+        return 0;
+    }
+
     private void playZoneAction(boolean episodesExist) {
         if (controlZone == 0) {
             dispatchPlayPause();
-        } else if (controlZone == 3) {
-            cycleResizeMode();
-            final ImageButton frameButton = findViewById(R.id.button_frame);
-            updateFrameButtonIcon(frameButton);
+        } else if (controlZone == 3 && modeContainer != null
+                && modeContainer.getChildCount() > modeZoneIndex) {
+            modeContainer.getChildAt(modeZoneIndex).performClick();
         } else if (controlZone == 2 && audioTracksContainer != null
                 && audioTracksContainer.getChildCount() > audioZoneIndex) {
             audioTracksContainer.getChildAt(audioZoneIndex).performClick();
@@ -2344,51 +2653,57 @@ public class PlayerActivity extends Activity {
             episodeLabelView.setText("");
             return;
         }
-        Bundle item = currentPlaylistItem();
-        String name = null;
+        final Bundle item = currentPlaylistItem();
+        String episodeName = null;
         String prefix = "";
         if (item != null) {
-            String episodeTitle = item.getString("episode_title");
-            String itemTitle = item.getString("title");
-            name = episodeTitle != null ? episodeTitle : itemTitle;
-            int season = item.getInt("season", -1);
-            int episode = item.getInt("episode", -1);
+            final String episodeTitle = item.getString("episode_title");
+            final String itemTitle = item.getString("title");
+            // Lampa names an episode it has no real title for "Серия 1". That placeholder only
+            // repeats the episode number, so it is never used as the displayed name.
+            episodeName = (episodeTitle == null || isEpisodeNumberPlaceholder(episodeTitle))
+                    ? itemTitle : episodeTitle;
+            if (isEpisodeNumberPlaceholder(episodeName)
+                    || (episodeName != null && playlistTitle != null
+                    && episodeName.equalsIgnoreCase(playlistTitle))) {
+                episodeName = null;
+            }
+            final int season = item.getInt("season", -1);
+            final int episode = item.getInt("episode", -1);
             if (season > 0 && episode > 0) {
-                prefix = String.format(java.util.Locale.getDefault(), "S%02dE%02d  ", season, episode);
+                prefix = String.format(java.util.Locale.getDefault(), "S%02dE%02d", season, episode);
             }
         }
-        if (name == null) {
-            name = playlistTitle;
-        }
-        if (name == null) {
-            name = "Серия " + (playlistIndex + 1);
-        }
         final String shortPrefix = prefix.trim();
-        final boolean nameIsJustPrefix = name != null && !shortPrefix.isEmpty()
-                && name.equalsIgnoreCase(shortPrefix);
+        if (episodeName != null && episodeName.equalsIgnoreCase(shortPrefix)) {
+            // The "name" is just the SxxEyy code again.
+            episodeName = null;
+        }
         final String rowText;
-        if (nameIsJustPrefix || name == null || name.length() == 0) {
+        if (episodeName == null || episodeName.length() == 0) {
             rowText = shortPrefix;
         } else if (shortPrefix.isEmpty()) {
-            rowText = name;
+            rowText = episodeName;
         } else {
-            rowText = shortPrefix + "  ·  " + name;
+            rowText = shortPrefix + "  ·  " + episodeName;
         }
         episodeLabelView.setText(rowText);
         if (titleView != null) {
-            StringBuilder header = new StringBuilder();
+            final StringBuilder header = new StringBuilder();
             if (playlistTitle != null && playlistTitle.length() > 0) {
                 header.append(playlistTitle);
             }
-            final String headerPart = (!nameIsJustPrefix && name != null && name.length() > 0)
-                    ? name : shortPrefix;
-            if (headerPart.length() > 0) {
+            if (episodeName != null && episodeName.length() > 0) {
                 if (header.length() > 0) {
                     header.append("  ·  ");
                 }
-                header.append(headerPart);
+                header.append(episodeName);
             }
-            titleView.setText(header.length() > 0 ? header.toString() : rowText);
+            if (header.length() == 0) {
+                header.append(shortPrefix);
+            }
+            titleView.setText(header);
+            titleView.setVisibility(header.length() > 0 ? View.VISIBLE : View.GONE);
         }
         if (episodePrevButton != null) {
             episodePrevButton.setEnabled(playlistIndex > 0);
@@ -2399,6 +2714,21 @@ public class PlayerActivity extends Activity {
             episodeNextButton.setEnabled(hasNext);
             episodeNextButton.setAlpha(hasNext ? 1f : 0.4f);
         }
+    }
+
+    /** Lampa's placeholder for an episode without a proper name: "Серия 5", "5 серия", "1-4 серия из 10". */
+    private static final java.util.regex.Pattern EPISODE_NUMBER_NAME =
+            java.util.regex.Pattern.compile(
+                    "\\s*(?:(?:серия|эпизод|episode|series|seria)\\s*[№#]?\\s*\\d*"
+                            + "(?:\\s*(?:из|of)\\s*\\d+)?"
+                            + "|\\d+(?:\\s*[-—–]\\s*\\d+)?\\s*"
+                            + "(?:серия|эпизод|episode|series|seria)(?:\\s*(?:из|of)\\s*\\d+)?"
+                            + "|\\d+\\s*[xх]\\s*\\d+(?:\\s*[-—–]\\s*\\d+)?"
+                            + "|s\\d+\\s*[-—–]?\\s*e\\d+)\\s*[.,:;!—–-]*\\s*",
+                    java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.UNICODE_CASE);
+
+    private static boolean isEpisodeNumberPlaceholder(String name) {
+        return name != null && EPISODE_NUMBER_NAME.matcher(name).matches();
     }
 
     private void switchEpisode(int index) {
@@ -2427,6 +2757,8 @@ public class PlayerActivity extends Activity {
             // time and otherwise answers the next request too late (SocketTimeoutException).
             player.stop();
             player.clearMediaItems();
+            audioMemoryChecked = false;
+            audioMemoryApplied = false;
             player.setMediaItem(MediaItem.fromUri(Uri.parse(uriString)));
             player.prepare();
             if (startMs > 0) {
@@ -2604,6 +2936,7 @@ public class PlayerActivity extends Activity {
             for (int i = 0; i < trackGroup.length; i++) {
                 final Format format = trackGroup.getFormat(i);
                 final int trackIndex = i;
+                final int memoryIndex = added;
                 final TextView chip = new TextView(this);
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -2633,6 +2966,8 @@ public class PlayerActivity extends Activity {
                         trackSelector.setParameters(trackSelector.buildUponParameters()
                                 .setOverrideForType(new TrackSelectionOverride(trackGroup, trackIndex)));
                     }
+                    // Remember the choice for the next episode of this film/series.
+                    rememberAudioChoice(format, memoryIndex);
                     playerView.postDelayed(this::populateAudioTracksRow, 200);
                 });
                 audioTracksContainer.addView(chip);
@@ -2650,6 +2985,164 @@ public class PlayerActivity extends Activity {
         }
     }
 
+    /**
+     * Restores the audio track ("озвучка") that was picked for this film/series before. Lampa opens
+     * every episode as a separate launch, so without this the default track is selected each time.
+     * The stored choice is applied once per media item and never over a manual selection.
+     */
+    private void applyRememberedAudioTrack(final Tracks tracks) {
+        if (audioMemoryChecked || player == null || trackSelector == null || trackMemory == null) {
+            return;
+        }
+        final java.util.List<String> keys = audioMemoryKeys();
+        TrackMemory.Choice choice = null;
+        String matchedKey = null;
+        for (String key : keys) {
+            choice = trackMemory.recall(key);
+            if (choice != null) {
+                matchedKey = key;
+                break;
+            }
+        }
+        if (choice == null) {
+            audioMemoryChecked = true;
+            return;
+        }
+        int audioTracks = 0;
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() == C.TRACK_TYPE_AUDIO) {
+                audioTracks += group.getMediaTrackGroup().length;
+            }
+        }
+        if (audioTracks == 0) {
+            // The track list is not ready yet: wait for the next onTracksChanged.
+            return;
+        }
+        audioMemoryChecked = true;
+        final TrackSelectionOverride override = findAudioOverride(tracks, choice);
+        if (override == null) {
+            android.util.Log.i("JustLampa", "remembered audio track is not in this file: " + choice);
+            return;
+        }
+        trackSelector.setParameters(trackSelector.buildUponParameters()
+                .setOverrideForType(override));
+        audioMemoryApplied = true;
+        android.util.Log.i("JustLampa", "audio track restored for " + matchedKey + ": " + choice);
+    }
+
+    /**
+     * Finds the same озвучка in the current file: by label first (it names the voice-over),
+     * then by track language/id, and only as a last resort by order.
+     */
+    private TrackSelectionOverride findAudioOverride(final Tracks tracks, final TrackMemory.Choice choice) {
+        TrackGroup bestGroup = null;
+        int bestTrackIndex = -1;
+        int bestScore = 0;
+        int audioIndex = 0;
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() != C.TRACK_TYPE_AUDIO) {
+                continue;
+            }
+            final TrackGroup trackGroup = group.getMediaTrackGroup();
+            for (int i = 0; i < trackGroup.length; i++, audioIndex++) {
+                final Format format = trackGroup.getFormat(i);
+                final boolean sameLanguage = choice.language != null
+                        && choice.language.equalsIgnoreCase(format.language);
+                int score = 0;
+                if (!isBlank(choice.label) && choice.label.equalsIgnoreCase(format.label)) {
+                    score += 100 + (sameLanguage ? 20 : 0);
+                } else if (!isBlank(choice.id) && choice.id.equals(format.id)) {
+                    score += 40 + (sameLanguage ? 10 : 0);
+                } else if (sameLanguage) {
+                    score += 10;
+                }
+                if (choice.index == audioIndex) {
+                    score += 5;
+                }
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestGroup = trackGroup;
+                    bestTrackIndex = i;
+                }
+            }
+        }
+        if (bestGroup == null || bestScore <= 0) {
+            return null;
+        }
+        return new TrackSelectionOverride(bestGroup, bestTrackIndex);
+    }
+
+    private void rememberAudioChoice(final Format format, final int index) {
+        if (trackMemory == null) {
+            return;
+        }
+        final java.util.List<String> keys = audioMemoryKeys();
+        if (keys.isEmpty()) {
+            return;
+        }
+        for (String key : keys) {
+            trackMemory.remember(key, format, index);
+        }
+        audioMemoryChecked = true;
+        android.util.Log.i("JustLampa", "audio track remembered for " + keys
+                + ": label=" + format.label + " language=" + format.language + " index=" + index);
+    }
+
+    /**
+     * Keys that identify a film/series across episodes and launches: the title Lampa sends, the
+     * torrent <code>link</code>, or a normalized file name.
+     */
+    private java.util.List<String> audioMemoryKeys() {
+        final java.util.ArrayList<String> keys = new java.util.ArrayList<>(3);
+        addTitleKey(keys, playlistTitle);
+        addTitleKey(keys, apiTitle);
+        final Uri uri = mPrefs.mediaUri;
+        if (uri != null) {
+            try {
+                final String link = uri.getQueryParameter("link");
+                if (!isBlank(link)) {
+                    keys.add("link:" + link);
+                }
+            } catch (Throwable ignored) {
+            }
+            if (keys.isEmpty()) {
+                final String fileName = Utils.getFileName(this, uri);
+                if (fileName != null) {
+                    final String normalized = normalizeMediaName(fileName);
+                    if (normalized.length() > 0) {
+                        keys.add("file:" + normalized);
+                    }
+                }
+            }
+        }
+        return keys;
+    }
+
+    private static void addTitleKey(final java.util.List<String> keys, final String title) {
+        if (isBlank(title) || isEpisodeNumberPlaceholder(title)) {
+            return;
+        }
+        final String key = "title:" + title.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!keys.contains(key)) {
+            keys.add(key);
+        }
+    }
+
+    /** Drops the episode number from a file name, so every episode maps to one series key. */
+    private static String normalizeMediaName(final String name) {
+        String normalized = name.toLowerCase(java.util.Locale.ROOT);
+        normalized = normalized.replaceAll("\\.(mkv|mp4|m4v|avi|mov|ts|m2ts|webm|wmv)$", " ");
+        normalized = normalized.replaceAll("(?iu)\\bs\\s*\\d{1,2}\\s*[-—–]?\\s*e\\s*\\d{1,3}\\b", " ");
+        normalized = normalized.replaceAll("(?iu)\\b\\d{1,2}\\s*[xх]\\s*\\d{1,3}\\b", " ");
+        normalized = normalized.replaceAll("(?iu)(серия|эпизод|episode)\\s*\\d+", " ");
+        normalized = normalized.replaceAll("[^\\p{L}\\p{N}]+", " ").trim();
+        return normalized.replaceAll("\\s+", " ");
+    }
+
+    private static boolean isBlank(final String value) {
+        return value == null || value.trim().length() == 0;
+    }
+
     private class PlayerListener implements Player.Listener {
         private int sourceErrorRetries = 0;
         @Override
@@ -2662,6 +3155,7 @@ public class PlayerActivity extends Activity {
 
         @Override
         public void onTracksChanged(Tracks tracks) {
+            applyRememberedAudioTrack(tracks);
             populateAudioTracksRow();
             checkUnsupportedVideoFormat(tracks);
         }
@@ -2909,7 +3403,9 @@ public class PlayerActivity extends Activity {
                         player.setPlaybackSpeed(mPrefs.speed);
                     }
                     if (!apiAccess) {
-                        setSelectedTracks(mPrefs.subtitleTrackId, mPrefs.audioTrackId);
+                        // A per-title audio choice (if any) wins over the global "last track" pref.
+                        setSelectedTracks(mPrefs.subtitleTrackId,
+                                audioMemoryApplied ? null : mPrefs.audioTrackId);
                     }
                 }
             } else if (state == Player.STATE_ENDED) {

@@ -15,6 +15,12 @@ import java.lang.reflect.Method;
 class CustomDefaultTimeBar extends DefaultTimeBar {
 
     Rect scrubberBar;
+    /**
+     * Bounds of the line drawn by {@link DefaultTimeBar}, in this view's coordinates. Unlike the
+     * view's padding it also accounts for the internal scrubber padding and bar gravity, so the
+     * custom play-head marker can be placed exactly on the line.
+     */
+    private Rect progressBar;
     private boolean scrubbing;
     private int scrubbingStartX;
     private boolean pendingTap;
@@ -49,21 +55,40 @@ class CustomDefaultTimeBar extends DefaultTimeBar {
 
     public CustomDefaultTimeBar(Context context, @Nullable AttributeSet attrs, int defStyleAttr, @Nullable AttributeSet timebarAttrs, int defStyleRes) {
         super(context, attrs, defStyleAttr, timebarAttrs, defStyleRes);
+        scrubberBar = getRectField("scrubberBar");
+        progressBar = getRectField("progressBar");
+    }
+
+    private Rect getRectField(String name) {
         try {
-            Field field = DefaultTimeBar.class.getDeclaredField("scrubberBar");
+            Field field = DefaultTimeBar.class.getDeclaredField(name);
             field.setAccessible(true);
-            scrubberBar = (Rect) field.get(this);
+            return (Rect) field.get(this);
         } catch (NoSuchFieldException | IllegalAccessException e) {
             e.printStackTrace();
+            return null;
+        }
+    }
+
+    /**
+     * Copies the bounds of the drawn time bar into {@code out}, in this view's coordinates. Falls
+     * back to the padded content area if the internal field is unavailable.
+     */
+    void getBarBounds(Rect out) {
+        if (progressBar != null) {
+            out.set(progressBar);
+        } else {
+            out.set(getPaddingLeft(), getPaddingTop(),
+                    getWidth() - getPaddingRight(), getHeight() - getPaddingBottom());
         }
     }
 
     private float fractionForX(float x) {
-        final int inner = getWidth() - getPaddingLeft() - getPaddingRight();
-        if (inner <= 0) {
+        final Rect bar = progressBar;
+        if (bar == null || bar.width() <= 0) {
             return 0f;
         }
-        return Math.max(0f, Math.min(1f, (x - getPaddingLeft()) / (float) inner));
+        return Math.max(0f, Math.min(1f, (x - bar.left) / (float) bar.width()));
     }
 
     @Override

@@ -11,7 +11,7 @@ android {
         applicationId "com.lampaua.player"
         minSdkVersion 24
         targetSdkVersion 35
-        versionCode 221
+        versionCode 222
         versionName "0.${versionCode}-pcm"
         if (abiFilter) {
             def abiCodeMap = ["x86": 1, "x86_64": 2, "armeabi-v7a": 3, "arm64-v8a": 4]

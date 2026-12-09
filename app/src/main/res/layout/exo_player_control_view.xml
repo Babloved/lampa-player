@@ -243,6 +243,24 @@
 
       </HorizontalScrollView>
 
+      <HorizontalScrollView android:id="@+id/mode_row"
+          android:layout_width="match_parent"
+          android:layout_height="match_parent"
+          android:visibility="gone"
+          android:paddingStart="16dp"
+          android:paddingEnd="16dp"
+          android:clipToPadding="false"
+          android:scrollbars="none">
+
+        <LinearLayout android:id="@+id/mode_container"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center_vertical"
+            android:orientation="horizontal"
+            android:layoutDirection="ltr" />
+
+      </HorizontalScrollView>
+
     </FrameLayout>
 
   </LinearLayout>
