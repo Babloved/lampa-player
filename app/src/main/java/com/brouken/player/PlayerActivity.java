@@ -1167,6 +1167,9 @@ public class PlayerActivity extends Activity {
             case KeyEvent.KEYCODE_BUTTON_SELECT:
                 if (player == null)
                     break;
+                if (formatNoticeShown) {
+                    return true;
+                }
                 if (keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE) {
                     player.pause();
                 } else if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY) {
@@ -2694,7 +2697,11 @@ public class PlayerActivity extends Activity {
             formatNoticeShown = true;
             android.util.Log.i("JustLampa", "unsupported video format, showing notice");
             if (player != null) {
+                // Mute as well as pause: the TV keeps a hardware audio pipeline alive for a
+                // moment after pause, and a source-error retry must not bring the audio back.
                 player.setPlayWhenReady(false);
+                player.pause();
+                player.setVolume(0f);
             }
             // PlayerView only shows its error view while the player itself reports an error, so
             // draw the notice ourselves in the activity root.
@@ -2736,6 +2743,11 @@ public class PlayerActivity extends Activity {
 
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
+            if (formatNoticeShown && isPlaying && player != null) {
+                // Nothing may start playing again behind the unsupported-format notice.
+                player.pause();
+                player.setVolume(0f);
+            }
             playerView.setKeepScreenOn(isPlaying);
             if (isPlaying) {
                 switchRetryPending = false;
@@ -2890,6 +2902,10 @@ public class PlayerActivity extends Activity {
 
         @Override
         public void onPlayerError(PlaybackException error) {
+            if (formatNoticeShown) {
+                // The format notice is on screen; never retry or resume behind it.
+                return;
+            }
             if (error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED) {
                 // The firmware advertises a codec that cannot be instantiated (VC-1 on this TV);
                 // do not retry and do not fall back to audio only.
