@@ -98,6 +98,7 @@ adb install -r <apk>
 - [docs/diagnosis-freezes.md](docs/diagnosis-freezes.md) — разбор зависаний ТВ (аудио-HAL и PQ)
 - [docs/tv-cleanup.md](docs/tv-cleanup.md) — что отключено на телевизоре и как вернуть
 - [docs/restore-bloat.ps1](docs/restore-bloat.ps1) — скрипт возврата отключённых пакетов
+- [docs/fix-tv-services.ps1](docs/fix-tv-services.ps1) — возврат системных сервисов (голосовой ввод, светодиод)
 
 ## Лицензия
 

@@ -1,4 +1,9 @@
-TV cleanup: restore script (run: adb shell "pm enable <pkg>" for each)
+﻿TV cleanup: restore script (run: adb shell "pm enable <pkg>" for each)
+State: 2026-12-09 — com.google.android.katniss, com.google.android.tts и
+com.mitv.overseaservice возвращены и должны оставаться включёнными:
+katniss/tts — голосовой поиск, Ассистент и голосовой ввод с клавиатуры,
+overseaservice — светодиод-индикатор на корпусе (гаснет в режиме ожидания).
+Подробности — tv-cleanup.md, скрипт проверки — fix-tv-services.ps1.
 
 adb shell pm enable com.miui.tv.analytics
 adb shell pm enable com.xiaomi.statistic
