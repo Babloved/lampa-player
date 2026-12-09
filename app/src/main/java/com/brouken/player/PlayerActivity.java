@@ -219,6 +219,7 @@ public class PlayerActivity extends Activity {
     private boolean delegatedToLampa = false;
     private boolean pausedReportSent = false;
     private boolean formatNoticeShown = false;
+    private boolean retriedFromStart = false;
     private boolean pendingInitialPlayFocus = true;
     private int controlZone = -1;
     private boolean lastControllerVisible = false;
@@ -2696,22 +2697,41 @@ public class PlayerActivity extends Activity {
             }
             formatNoticeShown = true;
             android.util.Log.i("JustLampa", "unsupported video format, showing notice");
+            silencePlayback();
+            showOverlayNotice(getString(R.string.format_unsupported));
+        }
+
+        private void showPlaybackFailedNotice() {
+            if (formatNoticeShown || playerView == null) {
+                return;
+            }
+            formatNoticeShown = true;
+            android.util.Log.i("JustLampa", "playback failed, showing notice");
+            silencePlayback();
+            showOverlayNotice(getString(R.string.playback_failed));
+        }
+
+        private void silencePlayback() {
             if (player != null) {
                 // Mute as well as pause: the TV keeps a hardware audio pipeline alive for a
-                // moment after pause, and a source-error retry must not bring the audio back.
+                // moment after pause, and a retry must not bring the audio back.
                 player.setPlayWhenReady(false);
                 player.pause();
                 player.setVolume(0f);
             }
-            // PlayerView only shows its error view while the player itself reports an error, so
-            // draw the notice ourselves in the activity root.
+            if (playerView != null) {
+                playerView.setCustomErrorMessage(null);
+            }
+        }
+
+        private void showOverlayNotice(String text) {
             FrameLayout overlay = new FrameLayout(PlayerActivity.this);
             overlay.setLayoutParams(new ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             overlay.setFocusable(false);
             overlay.setClickable(false);
             TextView notice = new TextView(PlayerActivity.this);
-            notice.setText(getString(R.string.format_unsupported));
+            notice.setText(text);
             notice.setTextColor(0xFFFFFFFF);
             notice.setTextSize(24);
             notice.setGravity(android.view.Gravity.CENTER);
@@ -2936,7 +2956,14 @@ public class PlayerActivity extends Activity {
                     final long retryDelay = sourceErrorRetries == 1 ? 300L
                             : 1500L * (sourceErrorRetries - 1);
                     final MediaItem failedItem = player.getCurrentMediaItem();
-                    final long retryPosition = Math.max(0, player.getCurrentPosition());
+                    long currentPosition = Math.max(0, player.getCurrentPosition());
+                    if (currentPosition > 0 && !retriedFromStart) {
+                        // A broken container often cannot be opened at a resume position (the
+                        // seek reads past EOF); start over so the tracks can still be parsed.
+                        retriedFromStart = true;
+                        currentPosition = 0;
+                    }
+                    final long retryPosition = currentPosition;
                     android.util.Log.w("JustLampa", "source error, retry #" + sourceErrorRetries
                             + " in " + retryDelay + "ms at " + (retryPosition / 1000) + "s");
                     updateLoading(true);
@@ -2957,9 +2984,10 @@ public class PlayerActivity extends Activity {
             if (error instanceof ExoPlaybackException) {
                 final ExoPlaybackException exoPlaybackException = (ExoPlaybackException) error;
                 if (exoPlaybackException.type == ExoPlaybackException.TYPE_SOURCE) {
-                    // Out of retries: leave the player instead of hanging on a frozen frame.
-                    releasePlayer(false);
-                    finish();
+                    // Out of retries: keep the player on screen with a message instead of closing
+                    // silently (the user can still go back).
+                    retriedFromStart = false;
+                    showPlaybackFailedNotice();
                     return;
                 }
                 if (controllerVisible && controllerVisibleFully) {
