@@ -9,6 +9,7 @@ import android.annotation.TargetApi;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.AppOpsManager;
+import android.app.Dialog;
 import android.app.PendingIntent;
 import android.app.PictureInPictureParams;
 import android.app.RemoteAction;
@@ -24,6 +25,7 @@ import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Icon;
 import android.hardware.display.DisplayManager;
 import android.media.AudioManager;
@@ -40,6 +42,7 @@ import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.util.Rational;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -49,6 +52,7 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.view.accessibility.CaptioningManager;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -1954,6 +1958,104 @@ public class PlayerActivity extends Activity {
         });
     }
 
+    private Dialog createPlayerDialog() {
+        final Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setContentView(R.layout.dialog_player);
+        return dialog;
+    }
+
+    /**
+     * Translucent panel in the player's own style: rounded dark background over the dimmed
+     * video, white text and the same focus-ring buttons as the audio-track chips.
+     */
+    private void layoutPlayerDialog(final Dialog dialog) {
+        final Window window = dialog.getWindow();
+        if (window == null) {
+            return;
+        }
+        window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        window.setDimAmount(0.55f);
+        window.setGravity(Gravity.CENTER);
+        final DisplayMetrics metrics = getResources().getDisplayMetrics();
+        final int width = Math.min((int) (metrics.widthPixels * 0.82f), Utils.dpToPx(760));
+        window.setLayout(Math.max(width, Utils.dpToPx(320)), ViewGroup.LayoutParams.WRAP_CONTENT);
+    }
+
+    private Dialog showPlayerDialog(final String title, final CharSequence message,
+                                    final String positiveText, final Runnable positiveAction,
+                                    final String negativeText, final Runnable negativeAction,
+                                    final boolean cancelable, final Runnable dismissAction,
+                                    final Runnable cancelAction) {
+        final Dialog dialog = createPlayerDialog();
+        dialog.setCancelable(cancelable);
+        final TextView titleView = dialog.findViewById(R.id.player_dialog_title);
+        final TextView messageView = dialog.findViewById(R.id.player_dialog_message);
+        final TextView positive = dialog.findViewById(R.id.player_dialog_positive);
+        final TextView negative = dialog.findViewById(R.id.player_dialog_negative);
+        titleView.setText(title);
+        messageView.setText(message);
+        final View.OnFocusChangeListener focusListener = (v, hasFocus) ->
+                v.setBackgroundResource(hasFocus
+                        ? R.drawable.bg_frame_active : R.drawable.bg_frame_idle);
+        positive.setOnFocusChangeListener(focusListener);
+        negative.setOnFocusChangeListener(focusListener);
+        if (positiveText == null) {
+            positive.setVisibility(View.GONE);
+        } else {
+            positive.setText(positiveText);
+            positive.setOnClickListener(v -> {
+                dialog.dismiss();
+                if (positiveAction != null) {
+                    positiveAction.run();
+                }
+            });
+        }
+        if (negativeText == null) {
+            negative.setVisibility(View.GONE);
+        } else {
+            negative.setText(negativeText);
+            negative.setOnClickListener(v -> {
+                dialog.dismiss();
+                if (negativeAction != null) {
+                    negativeAction.run();
+                }
+            });
+        }
+        if (dismissAction != null) {
+            dialog.setOnDismissListener(d -> dismissAction.run());
+        }
+        if (cancelAction != null) {
+            dialog.setOnCancelListener(d -> cancelAction.run());
+        }
+        dialog.show();
+        layoutPlayerDialog(dialog);
+        if (positive.getVisibility() == View.VISIBLE) {
+            positive.requestFocus();
+        } else if (negative.getVisibility() == View.VISIBLE) {
+            negative.requestFocus();
+        }
+        return dialog;
+    }
+
+    private Dialog showProgressDialog(final String title) {
+        final Dialog dialog = createPlayerDialog();
+        dialog.setCancelable(false);
+        final TextView titleView = dialog.findViewById(R.id.player_dialog_title);
+        final TextView messageView = dialog.findViewById(R.id.player_dialog_message);
+        final ProgressBar progress = dialog.findViewById(R.id.player_dialog_progress);
+        final View buttons = dialog.findViewById(R.id.player_dialog_buttons);
+        titleView.setText(title);
+        messageView.setText("Загрузка… 0 %");
+        buttons.setVisibility(View.GONE);
+        progress.setProgress(0);
+        progress.setVisibility(View.VISIBLE);
+        dialog.show();
+        layoutPlayerDialog(dialog);
+        return dialog;
+    }
+
     private void showUpdateDialog(final UpdateChecker.UpdateInfo info, final boolean force) {
         if (updateDialogVisible || isFinishing()) {
             return;
@@ -1965,23 +2067,20 @@ public class PlayerActivity extends Activity {
         if (info.notes != null && info.notes.length() > 0) {
             message.append("\n\n").append(info.notes);
         }
-        final AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Доступно обновление")
-                .setMessage(message)
-                .setPositiveButton("Обновить", (d, w) -> startUpdateDownload(info))
-                .setNegativeButton("Позже", (d, w) -> {
+        showPlayerDialog("Доступно обновление", message,
+                "Обновить", () -> startUpdateDownload(info),
+                "Позже", () -> {
                     if (!force) {
                         UpdateChecker.skip(this, info);
                     }
-                })
-                .create();
-        dialog.setOnCancelListener(d -> {
-            if (!force) {
-                UpdateChecker.skip(this, info);
-            }
-        });
-        dialog.setOnDismissListener(d -> updateDialogVisible = false);
-        dialog.show();
+                },
+                true,
+                () -> updateDialogVisible = false,
+                () -> {
+                    if (!force) {
+                        UpdateChecker.skip(this, info);
+                    }
+                });
     }
 
     private void startUpdateDownload(final UpdateChecker.UpdateInfo info) {
@@ -1992,41 +2091,21 @@ public class PlayerActivity extends Activity {
             // The system installer needs "install unknown apps" for this package; the download
             // continues automatically when the user comes back from the settings screen.
             pendingUpdate = info;
-            new AlertDialog.Builder(this)
-                    .setTitle("Нужно разрешение")
-                    .setMessage("Разрешите установку приложений из «Lampa Player», затем вернитесь "
-                            + "в плеер — загрузка обновления начнётся автоматически.")
-                    .setPositiveButton("Открыть настройки",
-                            (d, w) -> UpdateChecker.openUnknownSourcesSettings(this))
-                    .setNegativeButton("Отмена", (d, w) -> pendingUpdate = null)
-                    .show();
+            showPlayerDialog("Нужно разрешение",
+                    "Разрешите установку приложений из «Lampa Player», затем вернитесь "
+                            + "в плеер — загрузка обновления начнётся автоматически.",
+                    "Открыть настройки", () -> UpdateChecker.openUnknownSourcesSettings(this),
+                    "Отмена", () -> pendingUpdate = null,
+                    true, null, () -> pendingUpdate = null);
             return;
         }
         showDownloadProgress(info);
     }
 
     private void showDownloadProgress(final UpdateChecker.UpdateInfo info) {
-        final int pad = Utils.dpToPx(20);
-        final LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(pad, pad / 2, pad, 0);
-        final TextView label = new TextView(this);
-        label.setText("Загрузка… 0 %");
-        final ProgressBar progress = new ProgressBar(
-                this, null, android.R.attr.progressBarStyleHorizontal);
-        progress.setMax(100);
-        final LinearLayout.LayoutParams progressParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        progressParams.topMargin = pad / 3;
-        content.addView(label);
-        content.addView(progress, progressParams);
-
-        final AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Обновление до " + info.versionLabel)
-                .setView(content)
-                .setCancelable(false)
-                .create();
-        dialog.show();
+        final Dialog dialog = showProgressDialog("Обновление до " + info.versionLabel);
+        final TextView label = dialog.findViewById(R.id.player_dialog_message);
+        final ProgressBar progress = dialog.findViewById(R.id.player_dialog_progress);
 
         final int[] lastPercent = {-1};
         new Thread(() -> {
@@ -2075,11 +2154,8 @@ public class PlayerActivity extends Activity {
         if (isFinishing()) {
             return;
         }
-        new AlertDialog.Builder(this)
-                .setTitle("Обновление")
-                .setMessage(text)
-                .setPositiveButton("Закрыть", null)
-                .show();
+        showPlayerDialog("Обновление", text, "Закрыть", null, null, null,
+                true, null, null);
     }
 
     /** Debug helper: `--ez demo_update true` opens the update dialog for the latest release. */
