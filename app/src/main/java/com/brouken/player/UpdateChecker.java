@@ -46,16 +46,22 @@ class UpdateChecker {
     private static final String API_LATEST = "https://api.github.com/repos/" + REPO + "/releases/latest";
     private static final String API_RELEASES = "https://api.github.com/repos/" + REPO + "/releases?per_page=10";
     private static final String USER_AGENT = "LampaPlayer";
-    /** How long a check result is reused before the next GitHub request. */
-    private static final long CHECK_INTERVAL_MS = 30 * 60 * 1000L;
+    /** GitHub is checked at most once a day; the result is stored across launches. */
+    private static final long CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000L;
+    /** After a failed request do not hammer GitHub: retry in an hour. */
+    private static final long RETRY_INTERVAL_MS = 60 * 60 * 1000L;
     private static final String PREFS = "update";
     private static final String KEY_SKIPPED = "skippedVersion";
+    private static final String KEY_LAST_CHECK = "lastCheckAt";
+    private static final String KEY_VERSION_CODE = "latestVersionCode";
+    private static final String KEY_VERSION_LABEL = "latestVersionLabel";
+    private static final String KEY_APK_URL = "latestApkUrl";
+    private static final String KEY_SHA256 = "latestSha256";
+    private static final String KEY_NOTES = "latestNotes";
     private static final Pattern DOTTED_VERSION = Pattern.compile("(\\d+)\\.(\\d+)");
     private static final Pattern DIGITS = Pattern.compile("\\d+");
     private static final int MAX_NOTES_LENGTH = 400;
 
-    private static volatile UpdateInfo sCached;
-    private static volatile long sCheckedAt;
     private static volatile boolean sFetching;
     private static final java.util.List<Callback> sPending = new java.util.ArrayList<>();
 
@@ -86,13 +92,17 @@ class UpdateChecker {
     private UpdateChecker() {
     }
 
-    /** Latest release, cached for {@link #CHECK_INTERVAL_MS}; callbacks are posted on the main thread. */
-    static void checkAsync(final Callback callback) {
+    /**
+     * Latest release, checked at most once a day. The result (or the last known one) is stored in
+     * preferences, so opening the next episode costs no network request at all.
+     */
+    static void checkAsync(final Context context, final Callback callback) {
         final Handler main = new Handler(Looper.getMainLooper());
+        final SharedPreferences preferences = prefs(context);
         final long now = System.currentTimeMillis();
-        if (now - sCheckedAt < CHECK_INTERVAL_MS) {
-            final UpdateInfo cached = sCached;
-            main.post(() -> callback.onResult(cached));
+        if (now - preferences.getLong(KEY_LAST_CHECK, 0) < CHECK_INTERVAL_MS) {
+            final UpdateInfo stored = loadStored(preferences);
+            main.post(() -> callback.onResult(stored));
             return;
         }
         final boolean startFetch;
@@ -107,6 +117,7 @@ class UpdateChecker {
             // The running check will notify every queued callback when it finishes.
             return;
         }
+        final Context appContext = context.getApplicationContext();
         new Thread(() -> {
             UpdateInfo info = null;
             try {
@@ -114,19 +125,34 @@ class UpdateChecker {
                 if (info != null) {
                     Log.i(TAG, "latest release " + info.versionLabel
                             + ", installed " + BuildConfig.VERSION_NAME);
+                } else {
+                    Log.i(TAG, "no GitHub release found");
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "update check failed: " + t.getMessage());
             } finally {
                 final java.util.List<Callback> pending;
                 synchronized (UpdateChecker.class) {
-                    sCached = info;
-                    sCheckedAt = System.currentTimeMillis();
-                    sFetching = false;
                     pending = new java.util.ArrayList<>(sPending);
                     sPending.clear();
+                    sFetching = false;
                 }
-                final UpdateInfo result = info;
+                final SharedPreferences.Editor editor = prefs(appContext).edit();
+                final long checkedAt = System.currentTimeMillis();
+                if (info != null) {
+                    editor.putLong(KEY_LAST_CHECK, checkedAt);
+                    editor.putInt(KEY_VERSION_CODE, info.versionCode);
+                    editor.putString(KEY_VERSION_LABEL, info.versionLabel);
+                    editor.putString(KEY_APK_URL, info.apkUrl);
+                    editor.putString(KEY_SHA256, info.sha256);
+                    editor.putString(KEY_NOTES, info.notes);
+                } else {
+                    // Keep the last known release in store, but retry sooner than in a day.
+                    editor.putLong(KEY_LAST_CHECK,
+                            checkedAt - CHECK_INTERVAL_MS + RETRY_INTERVAL_MS);
+                }
+                editor.apply();
+                final UpdateInfo result = info != null ? info : loadStored(prefs(appContext));
                 main.post(() -> {
                     for (Callback queued : pending) {
                         queued.onResult(result);
@@ -134,6 +160,18 @@ class UpdateChecker {
                 });
             }
         }, "update-check").start();
+    }
+
+    private static UpdateInfo loadStored(final SharedPreferences preferences) {
+        final int code = preferences.getInt(KEY_VERSION_CODE, -1);
+        final String label = preferences.getString(KEY_VERSION_LABEL, null);
+        final String url = preferences.getString(KEY_APK_URL, null);
+        if (code < 0 || label == null || url == null) {
+            return null;
+        }
+        return new UpdateInfo(code, label, url,
+                preferences.getString(KEY_SHA256, null),
+                preferences.getString(KEY_NOTES, ""));
     }
 
     static boolean isNewer(final UpdateInfo info) {

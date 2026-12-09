@@ -1947,7 +1947,7 @@ public class PlayerActivity extends Activity {
         if (updateDialogVisible || isFinishing()) {
             return;
         }
-        UpdateChecker.checkAsync(info -> {
+        UpdateChecker.checkAsync(this, info -> {
             if (info == null || isFinishing()) {
                 return;
             }
@@ -2160,7 +2160,7 @@ public class PlayerActivity extends Activity {
 
     /** Debug helper: `--ez demo_update true` opens the update dialog for the latest release. */
     private void showDemoUpdate() {
-        UpdateChecker.checkAsync(info -> {
+        UpdateChecker.checkAsync(this, info -> {
             if (info != null) {
                 showUpdateDialog(info, true);
             } else if (playerView != null) {
@@ -3095,24 +3095,43 @@ public class PlayerActivity extends Activity {
             return;
         }
         audioMemoryChecked = true;
-        final TrackSelectionOverride override = findAudioOverride(tracks, choice);
-        if (override == null) {
+        final AudioMatch match = findAudioMatch(tracks, choice);
+        if (match == null) {
             android.util.Log.i("JustLampa", "remembered audio track is not in this file: " + choice);
             return;
         }
-        trackSelector.setParameters(trackSelector.buildUponParameters()
-                .setOverrideForType(override));
+        // Already on the wanted voice-over: never re-set the override, the audio sink would be
+        // reconfigured for nothing (and on this TV that costs a noticeable pause at start).
         audioMemoryApplied = true;
+        if (match.selected) {
+            android.util.Log.i("JustLampa", "audio track already selected: " + choice);
+            return;
+        }
+        trackSelector.setParameters(trackSelector.buildUponParameters()
+                .setOverrideForType(new TrackSelectionOverride(match.group, match.index)));
         android.util.Log.i("JustLampa", "audio track restored for " + matchedKey + ": " + choice);
+    }
+
+    private static final class AudioMatch {
+        final TrackGroup group;
+        final int index;
+        final boolean selected;
+
+        AudioMatch(TrackGroup group, int index, boolean selected) {
+            this.group = group;
+            this.index = index;
+            this.selected = selected;
+        }
     }
 
     /**
      * Finds the same озвучка in the current file: by label first (it names the voice-over),
      * then by track language/id, and only as a last resort by order.
      */
-    private TrackSelectionOverride findAudioOverride(final Tracks tracks, final TrackMemory.Choice choice) {
+    private AudioMatch findAudioMatch(final Tracks tracks, final TrackMemory.Choice choice) {
         TrackGroup bestGroup = null;
         int bestTrackIndex = -1;
+        boolean bestSelected = false;
         int bestScore = 0;
         int audioIndex = 0;
         for (Tracks.Group group : tracks.getGroups()) {
@@ -3139,13 +3158,14 @@ public class PlayerActivity extends Activity {
                     bestScore = score;
                     bestGroup = trackGroup;
                     bestTrackIndex = i;
+                    bestSelected = group.isTrackSelected(i);
                 }
             }
         }
         if (bestGroup == null || bestScore <= 0) {
             return null;
         }
-        return new TrackSelectionOverride(bestGroup, bestTrackIndex);
+        return new AudioMatch(bestGroup, bestTrackIndex, bestSelected);
     }
 
     private void rememberAudioChoice(final Format format, final int index) {
