@@ -218,6 +218,7 @@ public class PlayerActivity extends Activity {
     private boolean switchRetryPending = false;
     private boolean delegatedToLampa = false;
     private boolean pausedReportSent = false;
+    private boolean formatNoticeShown = false;
     private boolean pendingInitialPlayFocus = true;
     private int controlZone = -1;
     private boolean lastControllerVisible = false;
@@ -2658,6 +2659,64 @@ public class PlayerActivity extends Activity {
         @Override
         public void onTracksChanged(Tracks tracks) {
             populateAudioTracksRow();
+            checkUnsupportedVideoFormat(tracks);
+        }
+
+        /**
+         * Some legacy formats (VC-1 on this TV, and other codecs the firmware cannot decode)
+         * have no renderer at all. Instead of silently playing audio only, tell the user that the
+         * format is no longer supported.
+         */
+        private void checkUnsupportedVideoFormat(Tracks tracks) {
+            if (formatNoticeShown || player == null) {
+                return;
+            }
+            boolean hasVideo = false;
+            boolean unsupportedVideo = false;
+            for (Tracks.Group group : tracks.getGroups()) {
+                if (group.getType() != C.TRACK_TYPE_VIDEO) {
+                    continue;
+                }
+                hasVideo = true;
+                if (!group.isSupported()) {
+                    unsupportedVideo = true;
+                }
+            }
+            if (hasVideo && unsupportedVideo) {
+                showUnsupportedFormatNotice();
+            }
+        }
+
+        private void showUnsupportedFormatNotice() {
+            if (formatNoticeShown || playerView == null) {
+                return;
+            }
+            formatNoticeShown = true;
+            android.util.Log.i("JustLampa", "unsupported video format, showing notice");
+            if (player != null) {
+                player.setPlayWhenReady(false);
+            }
+            // PlayerView only shows its error view while the player itself reports an error, so
+            // draw the notice ourselves in the activity root.
+            FrameLayout overlay = new FrameLayout(PlayerActivity.this);
+            overlay.setLayoutParams(new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            overlay.setFocusable(false);
+            overlay.setClickable(false);
+            TextView notice = new TextView(PlayerActivity.this);
+            notice.setText(getString(R.string.format_unsupported));
+            notice.setTextColor(0xFFFFFFFF);
+            notice.setTextSize(24);
+            notice.setGravity(android.view.Gravity.CENTER);
+            notice.setPadding(48, 32, 48, 32);
+            notice.setBackgroundResource(R.drawable.exo_rounded_rectangle);
+            overlay.addView(notice, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.CENTER));
+            ViewGroup root = PlayerActivity.this.findViewById(R.id.coordinatorLayout);
+            if (root != null) {
+                root.addView(overlay);
+            }
         }
 
 
@@ -2831,6 +2890,12 @@ public class PlayerActivity extends Activity {
 
         @Override
         public void onPlayerError(PlaybackException error) {
+            if (error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED) {
+                // The firmware advertises a codec that cannot be instantiated (VC-1 on this TV);
+                // do not retry and do not fall back to audio only.
+                showUnsupportedFormatNotice();
+                return;
+            }
             android.util.Log.e("JustLampa", "player error: " + error.getErrorCodeName()
                     + " / " + error.getMessage());
             if (switchRetryPending) {

@@ -63,4 +63,5 @@
     <string name="frame_stretch">Растянуть</string>
     <string name="frame_button">Кадр</string>
     <string name="end_of_episode">Конец серии</string>
+    <string name="format_unsupported">Формат видео устарел и не поддерживается плеером</string>
 </resources>
