@@ -23,7 +23,14 @@ import okhttp3.ResponseBody;
 
 class SubtitleFetcher {
 
-    private PlayerActivity activity;
+    private final PlayerActivity activity;
+    private volatile boolean cancelled;
+    private final OkHttpClient client = new OkHttpClient.Builder().build();
+
+    void cancel() {
+        cancelled = true;
+        client.dispatcher().cancelAll();
+    }
     private CountDownLatch countDownLatch;
     private final List<Uri> urls;
     private Uri subtitleUri;
@@ -32,16 +39,12 @@ class SubtitleFetcher {
     public SubtitleFetcher(PlayerActivity activity, List<Uri> urls) {
         this.activity = activity;
         this.urls = urls;
-        this.foundUrls = new ArrayList<>();
+        this.foundUrls = Collections.synchronizedList(new ArrayList<>());
     }
 
     public void start() {
 
         new Thread(() -> {
-
-            OkHttpClient client = new OkHttpClient.Builder()
-                    //.callTimeout(15, TimeUnit.SECONDS)
-                    .build();
 
             Callback callback = new Callback() {
                 @Override
@@ -52,7 +55,6 @@ class SubtitleFetcher {
                 @Override
                 public void onResponse(@NonNull Call call, @NonNull Response response) throws IOException {
                     Uri url = Uri.parse(response.request().url().toString());
-                    Utils.log(response.code() + ": " + url);
                     if (response.isSuccessful()) {
                         foundUrls.add(url);
                     }
@@ -64,6 +66,7 @@ class SubtitleFetcher {
             countDownLatch = new CountDownLatch(urls.size());
 
             for (Uri url : urls) {
+                if (cancelled) return;
                 // Total Commander 3.24 / LAN plugin 3.20 does not support HTTP HEAD
                 //Request request = new Request.Builder().url(url.toString()).head().build();
                 if (HttpUrl.parse(url.toString()) == null) {
@@ -77,7 +80,8 @@ class SubtitleFetcher {
             try {
                 countDownLatch.await();
             } catch (InterruptedException e) {
-                e.printStackTrace();
+                Thread.currentThread().interrupt();
+                return;
             }
 
             for (Uri url : urls) {
@@ -87,23 +91,17 @@ class SubtitleFetcher {
                 }
             }
 
-            if (subtitleUri == null) {
+            if (cancelled || subtitleUri == null) {
                 return;
             }
 
-            Utils.log(subtitleUri.toString());
-
-            // ProtocolException when reusing client:
-            // java.net.ProtocolException: Unexpected status line: 1
-            client = new OkHttpClient.Builder()
-                    //.callTimeout(15, TimeUnit.SECONDS)
-                    .build();
-
+            // Some LAN servers cannot reuse the probe connection for the actual download.
+            client.connectionPool().evictAll();
             Request request = new Request.Builder().url(subtitleUri.toString()).build();
             try (Response response = client.newCall(request).execute()) {
                 final ResponseBody responseBody = response.body();
 
-                if (responseBody == null || responseBody.contentLength() > 2_000_000) {
+                if (cancelled || !response.isSuccessful() || responseBody == null || responseBody.contentLength() > 2_000_000) {
                     return;
                 }
 
@@ -115,6 +113,7 @@ class SubtitleFetcher {
                 }
 
                 activity.runOnUiThread(() -> {
+                    if (cancelled || activity.isFinishing() || activity.isDestroyed()) return;
                     activity.mPrefs.updateSubtitle(convertedSubtitleUri);
                     if (PlayerActivity.player != null) {
                         MediaItem mediaItem = PlayerActivity.player.getCurrentMediaItem();
@@ -129,8 +128,7 @@ class SubtitleFetcher {
                     }
                 });
             } catch (IOException e) {
-                Utils.log(e.toString());
-                e.printStackTrace();
+                if (!cancelled) Utils.log("Subtitle request failed");
             }
         }).start();
     }

@@ -506,7 +506,9 @@ class Utils {
 
     @RequiresApi(api = Build.VERSION_CODES.M)
     static void handleFrameRate(final PlayerActivity activity, float frameRate, boolean play) {
+        final Thread lookup = Thread.currentThread();
         activity.runOnUiThread(() -> {
+            if (activity.frameRateSwitchThread != lookup || lookup.isInterrupted()) return;
             boolean switchingModes = false;
 
             if (BuildConfig.DEBUG)
@@ -607,8 +609,7 @@ class Utils {
                         activity.releasePlayer();
                         Uri uri = DocumentFile.fromFile(pathFile).getUri();
                         if (video) {
-                            activity.mPrefs.setPersistent(true);
-                            activity.mPrefs.updateMedia(activity, uri, null);
+                            activity.openLocalMedia(uri, null);
                             activity.searchSubtitles();
                         } else {
                             // Convert subtitles to UTF-8 if necessary

@@ -136,7 +136,8 @@ class Prefs {
         mediaUri = uri;
         mediaType = type;
         updateSubtitle(null);
-        updateMeta(null, null, AspectRatioFrameLayout.RESIZE_MODE_FIT, 1.f, 1.f);
+        nonPersitentPosition = 0;
+        updateMeta(null, null, resizeMode, 1.f, 1.f);
 
         if (mediaType != null && mediaType.endsWith("/*")) {
             mediaType = null;

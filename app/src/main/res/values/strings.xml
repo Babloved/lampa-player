@@ -65,4 +65,12 @@
     <string name="end_of_episode">Конец серии</string>
     <string name="format_unsupported">Формат видео устарел и не поддерживается плеером</string>
     <string name="playback_failed">Не удалось воспроизвести файл</string>
+    <string name="reconnecting">Переподключение…</string>
+    <string name="stream_unreachable">Сервер не ответил. Проверьте подключение к сети.</string>
+    <string name="stream_unavailable">Сервер не выдал видео. Возможно, потребуется обновить ссылку.</string>
+    <string name="stream_read_error">Не удалось прочитать видео с текущей позиции.</string>
+    <string name="stream_retry">Повторить</string>
+    <string name="stream_restart">С начала</string>
+    <string name="back_to_lampa">В Lampa</string>
+    <string name="close_player">Закрыть</string>
 </resources>

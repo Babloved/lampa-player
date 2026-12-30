@@ -15,6 +15,11 @@ public class SubtitleFinder {
     private Uri baseUri;
     private String path;
     private final List<Uri> urls;
+    private SubtitleFetcher fetcher;
+
+    void cancel() {
+        if (fetcher != null) fetcher.cancel();
+    }
 
     public SubtitleFinder(PlayerActivity activity, Uri uri) {
         this.activity = activity;
@@ -56,8 +61,8 @@ public class SubtitleFinder {
         }
         urls.add(buildUri("vtt"));
 
-        SubtitleFetcher subtitleFetcher = new SubtitleFetcher(activity, urls);
-        subtitleFetcher.start();
+        fetcher = new SubtitleFetcher(activity, urls);
+        fetcher.start();
     }
 
 }

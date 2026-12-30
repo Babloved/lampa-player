@@ -55,6 +55,13 @@
             style="@style/PlayerDialogButton" />
 
         <TextView
+            android:id="@+id/player_dialog_restart"
+            style="@style/PlayerDialogButton"
+            android:layout_marginStart="10dp"
+            android:text="@string/stream_restart"
+            android:visibility="gone" />
+
+        <TextView
             android:id="@+id/player_dialog_positive"
             style="@style/PlayerDialogButton"
             android:layout_marginStart="10dp" />

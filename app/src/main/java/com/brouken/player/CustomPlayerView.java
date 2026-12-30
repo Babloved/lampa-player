@@ -9,12 +9,16 @@ import android.util.AttributeSet;
 import android.view.GestureDetector;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
+import android.view.SurfaceView;
+import android.view.TextureView;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.ImageButton;
 import android.widget.TextView;
 
 import androidx.core.view.GestureDetectorCompat;
 import androidx.media3.common.C;
+import androidx.media3.common.Player;
 import androidx.media3.exoplayer.SeekParameters;
 import androidx.media3.ui.AspectRatioFrameLayout;
 import androidx.media3.ui.PlayerView;
@@ -405,6 +409,50 @@ public class CustomPlayerView extends PlayerView implements GestureDetector.OnGe
 
     public void setIconLock(boolean locked) {
         exoErrorMessage.setCompoundDrawablesWithIntrinsicBounds(locked ? R.drawable.ic_lock_24dp : R.drawable.ic_lock_open_24dp, 0, 0, 0);
+    }
+
+    private View replacementSurface;
+
+    @Override
+    public View getVideoSurfaceView() {
+        return replacementSurface != null ? replacementSurface : super.getVideoSurfaceView();
+    }
+
+    // MTK PQ can drop frames after a long seek. Keep the new view, with Media3 owning its callbacks.
+    void recreateVideoSurface() {
+        Player player = getPlayer();
+        View old = getVideoSurfaceView();
+        if (player == null || old == null || !(old.getParent() instanceof ViewGroup)) return;
+        View replacement = old instanceof TextureView
+                ? new TextureView(getContext()) : new SurfaceView(getContext());
+        replacement.setScaleX(old.getScaleX());
+        replacement.setScaleY(old.getScaleY());
+        player.clearVideoSurface();
+        replaceSurface(old, replacement);
+        replacementSurface = replacement;
+        if (replacement instanceof SurfaceView) {
+            player.setVideoSurfaceView((SurfaceView) replacement);
+        } else {
+            player.setVideoTextureView((TextureView) replacement);
+        }
+    }
+
+    void restorePlayerSurface() {
+        // PlayerView.setPlayer always attaches the original view when a new player is created.
+        if (replacementSurface == null) return;
+        View original = super.getVideoSurfaceView();
+        if (replacementSurface.getParent() instanceof ViewGroup && original != null && original.getParent() == null) {
+            replaceSurface(replacementSurface, original);
+        }
+        replacementSurface = null;
+    }
+
+    private static void replaceSurface(View current, View replacement) {
+        ViewGroup parent = (ViewGroup) current.getParent();
+        int index = parent.indexOfChild(current);
+        ViewGroup.LayoutParams params = current.getLayoutParams();
+        parent.removeView(current);
+        parent.addView(replacement, index, params);
     }
 
     public void setScale(final float scale) {

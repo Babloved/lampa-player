@@ -213,22 +213,21 @@ public class PlayerActivity extends Activity {
     static final String API_SUBS_NAME = "subs.name";
     static final String API_TITLE = "title";
     static final String API_END_BY = "end_by";
-    boolean apiAccess;
-    boolean apiAccessPartial;
-    String apiTitle;
-    private final HashMap<String, String> httpHeaders = new HashMap<>();
-    // Just+ playlist API (used by Lampa): items, current index, title and result callback.
-    private ArrayList<Bundle> playlistItems;
-    private int playlistIndex = 0;
+    private PlaybackSession session = new PlaybackSession(null, 0);
+    private boolean apiAccess;
+    private String apiTitle;
     private String playlistTitle;
-    private android.app.PendingIntent playlistResultCallback;
-    private boolean playlistMode = false;
-    private boolean playlistReportSent = false;
-    private boolean switchRetryPending = false;
-    private boolean delegatedToLampa = false;
-    private boolean pausedReportSent = false;
-    private boolean formatNoticeShown = false;
-    private boolean retriedFromStart = false;
+    private boolean formatNoticeShown;
+    private View formatNotice;
+    private Dialog sourceErrorDialog;
+    private Runnable pendingRetry;
+    private Runnable pendingClose;
+    private Runnable demoEnd;
+    private Boolean resumePlayWhenReady;
+    private Thread episodeLookup;
+    private static final String STATE_URI = "playback.uri";
+    private static final String STATE_POSITION = "playback.position";
+    private static final String STATE_PLAYING = "playback.playing";
     private boolean pendingInitialPlayFocus = true;
     private int controlZone = -1;
     private boolean lastControllerVisible = false;
@@ -246,22 +245,11 @@ public class PlayerActivity extends Activity {
     /** The update check is started once per player instance, after playback has actually begun. */
     private boolean updateCheckStarted;
     private static final long UPDATE_CHECK_DELAY_MS = 5000L;
-    private int episodeZoneIndex = 1;
     private int timelineBarHeightDefault = -1;
     private static final long IDLE_HIDE_MS = 5000L;
-    private String lampaEpisodeTitle;
-    private int lampaSeason = -1;
-    private int lampaEpisode = -1;
-    private int lampaPositionSec = -1;
-    private long pendingStartPositionMs = -1;
-    private int lampaReportSize = 1;
-    private final HashMap<String, String> lampaReportExtras = new HashMap<>();
-    private TextView episodeLabelView;
-    private ImageButton episodePrevButton;
-    private ImageButton episodeNextButton;
-    List<MediaItem.SubtitleConfiguration> apiSubs = new ArrayList<>();
-    boolean intentReturnResult;
-    boolean playbackFinished;
+    private Bundle episodeInfo;
+    private final List<MediaItem.SubtitleConfiguration> apiSubs = new ArrayList<>();
+    private boolean playbackFinished;
 
     DisplayManager displayManager;
     DisplayManager.DisplayListener displayListener;
@@ -305,202 +293,6 @@ public class PlayerActivity extends Activity {
 
         if (isTvBox) {
             AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_YES);
-        }
-
-        final Intent launchIntent = getIntent();
-        final String action = launchIntent.getAction();
-        try {
-            android.util.Log.i("JustLampa", "action=" + action + " type=" + launchIntent.getType()
-                    + " pkg=" + launchIntent.getPackage() + " flags=0x" + Integer.toHexString(launchIntent.getFlags())
-                    + " data=" + launchIntent.getData());
-            Bundle dbg = launchIntent.getExtras();
-            if (dbg != null) {
-                for (String k : dbg.keySet()) {
-                    Object v = dbg.get(k);
-                    android.util.Log.i("JustLampa", "extra [" + k + "] = " + (v instanceof Object[] ? java.util.Arrays.deepToString((Object[]) v) : String.valueOf(v)));
-                }
-            }
-        } catch (Throwable ignored) { }
-
-        // Debug helper: `adb shell am start ... --ez demo_playlist true` shows the episode row
-        // with three synthetic items, so the playlist UI can be checked without Lampa.
-        if (launchIntent.getBooleanExtra("demo_playlist", false) && launchIntent.getData() != null) {
-            playlistItems = new ArrayList<>();
-            for (int demoIndex = 1; demoIndex <= 3; demoIndex++) {
-                Bundle demoItem = new Bundle();
-                demoItem.putString("uri", launchIntent.getData().toString());
-                demoItem.putString("episode_title", "Демо-серия " + demoIndex);
-                demoItem.putInt("season", 1);
-                demoItem.putInt("episode", demoIndex);
-                playlistItems.add(demoItem);
-            }
-            playlistMode = true;
-            playlistIndex = 0;
-            if (launchIntent.hasExtra("demo_pos")) {
-                pendingStartPositionMs = launchIntent.getIntExtra("demo_pos", 0) * 1000L;
-            }
-        }
-        // Just+ playlist API (Lampa sends the whole season as a playlist bundle).
-        Uri playlistStartUri = null;
-        final Bundle playlistBundle = launchIntent.getBundleExtra("playlist");
-        if (playlistBundle != null) {
-            try {
-                Parcelable[] items = playlistBundle.getParcelableArray("items");
-                if (items != null && items.length > 0) {
-                    playlistItems = new ArrayList<>();
-                    for (Parcelable p : items) {
-                        if (p instanceof Bundle) {
-                            playlistItems.add((Bundle) p);
-                        }
-                    }
-                    playlistMode = !playlistItems.isEmpty();
-                    playlistTitle = playlistBundle.getString("title");
-                    playlistIndex = playlistBundle.getInt("start_index", 0);
-                    if (playlistIndex < 0 || playlistIndex >= playlistItems.size()) {
-                        playlistIndex = 0;
-                    }
-                    playlistResultCallback = playlistBundle.getParcelable("result_callback");
-                    try {
-                        StringBuilder pkeys = new StringBuilder();
-                        for (String pk : playlistBundle.keySet()) {
-                            if (!"items".equals(pk)) {
-                                pkeys.append(pk).append("=").append(playlistBundle.get(pk)).append("; ");
-                            }
-                        }
-                        android.util.Log.i("JustLampa", "playlist keys: " + pkeys);
-                    } catch (Throwable ignored) {
-                    }
-                    lampaReportSize = Math.max(1, playlistItems.size());
-                    for (String reportKey : new String[]{"lampa_activity", "lampa_card"}) {
-                        String reportValue = playlistBundle.getString(reportKey);
-                        if (reportValue != null) {
-                            lampaReportExtras.put(reportKey, reportValue);
-                        }
-                    }
-                    String[] playlistHeaders = playlistBundle.getStringArray("headers");
-                    if (playlistHeaders != null) {
-                        for (int hi = 0; hi + 1 < playlistHeaders.length; hi += 2) {
-                            if (playlistHeaders[hi] != null && playlistHeaders[hi + 1] != null) {
-                                httpHeaders.put(playlistHeaders[hi], playlistHeaders[hi + 1]);
-                            }
-                        }
-                    }
-                    Bundle startItem = playlistItems.get(playlistIndex);
-                    lampaEpisodeTitle = startItem.getString("episode_title");
-                    lampaSeason = startItem.getInt("season", -1);
-                    lampaEpisode = startItem.getInt("episode", -1);
-                    lampaPositionSec = startItem.containsKey("position_sec")
-                            ? startItem.getInt("position_sec", -1) : -1;
-                    if (lampaPositionSec > 30) {
-                        // Applied right before the player is prepared: updateMedia() below resets
-                        // the stored position, so setting it here would be lost.
-                        pendingStartPositionMs = lampaPositionSec * 1000L;
-                    }
-                    try {
-                        StringBuilder keys = new StringBuilder();
-                        for (String k : startItem.keySet()) {
-                            keys.append(k).append("=").append(startItem.get(k)).append("; ");
-                        }
-                        android.util.Log.i("JustLampa", "item0: " + keys);
-                    } catch (Throwable ignored) {
-                    }
-                    if (startItem.getString("uri") != null) {
-                        playlistStartUri = Uri.parse(startItem.getString("uri"));
-                    }
-                    android.util.Log.i("JustLampa", "playlist items=" + playlistItems.size()
-                            + " start=" + playlistIndex + " title=" + playlistTitle
-                            + " callback=" + (playlistResultCallback != null));
-                }
-            } catch (Throwable t) {
-                android.util.Log.w("JustLampa", "playlist parse failed", t);
-            }
-        }
-
-        // Lampa often hands over a single torrent item for a whole season; rebuild the episode
-        // list from the streaming server (file index + ETag name) in that case.
-        if ((!playlistMode || playlistItems == null || playlistItems.size() <= 1)
-                && launchIntent.getData() != null) {
-            maybeScanEpisodes(launchIntent.getData());
-        }
-        final String type = launchIntent.getType();
-
-        if ("com.brouken.player.action.SHORTCUT_VIDEOS".equals(action)) {
-            openFile(Utils.getMoviesFolderUri());
-        } else if (Intent.ACTION_SEND.equals(action) && "text/plain".equals(type)) {
-            String text = launchIntent.getStringExtra(Intent.EXTRA_TEXT);
-            if (text != null) {
-                final Uri parsedUri = Uri.parse(text);
-                if (parsedUri.isAbsolute()) {
-                    mPrefs.updateMedia(this, parsedUri, null);
-                    focusPlay = true;
-                }
-            }
-        } else if (launchIntent.getData() != null || playlistStartUri != null) {
-            resetApiAccess();
-            final Uri uri = playlistStartUri != null ? playlistStartUri : launchIntent.getData();
-            if (SubtitleUtils.isSubtitle(uri, type)) {
-                handleSubtitles(uri);
-            } else {
-                Bundle bundle = launchIntent.getExtras();
-                if (bundle != null) {
-                    apiAccess = bundle.containsKey(API_POSITION) || bundle.containsKey(API_RETURN_RESULT)
-                            || bundle.containsKey(API_SUBS) || bundle.containsKey(API_SUBS_ENABLE);
-                    if (apiAccess) {
-                        mPrefs.setPersistent(false);
-                    } else if (bundle.containsKey(API_TITLE)) {
-                        apiAccessPartial = true;
-                    }
-                    apiTitle = bundle.getString(API_TITLE);
-                    try {
-                        String[] hdr = bundle.getStringArray("headers");
-                        if (hdr != null) {
-                            for (int hi = 0; hi + 1 < hdr.length; hi += 2) {
-                                if (hdr[hi] != null && hdr[hi + 1] != null) {
-                                    httpHeaders.put(hdr[hi], hdr[hi + 1]);
-                                }
-                            }
-                            android.util.Log.i("JustLampa", "applying " + httpHeaders.size() + " http header(s)");
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                }
-
-                mPrefs.updateMedia(this, uri, type);
-
-                if (bundle != null) {
-                    Uri defaultSub = null;
-                    Parcelable[] subsEnable = bundle.getParcelableArray(API_SUBS_ENABLE);
-                    if (subsEnable != null && subsEnable.length > 0) {
-                        defaultSub = (Uri) subsEnable[0];
-                    }
-
-                    Parcelable[] subs = bundle.getParcelableArray(API_SUBS);
-                    String[] subsName = bundle.getStringArray(API_SUBS_NAME);
-                    if (subs != null && subs.length > 0) {
-                        for (int i = 0; i < subs.length; i++) {
-                            Uri sub = (Uri) subs[i];
-                            String name = null;
-                            if (subsName != null && subsName.length > i) {
-                                name = subsName[i];
-                            }
-                            apiSubs.add(SubtitleUtils.buildSubtitle(this, sub, name, sub.equals(defaultSub)));
-                        }
-                    }
-                }
-
-                if (apiSubs.isEmpty()) {
-                    searchSubtitles();
-                }
-
-                if (bundle != null) {
-                    intentReturnResult = bundle.getBoolean(API_RETURN_RESULT);
-
-                    if (bundle.containsKey(API_POSITION)) {
-                        mPrefs.updatePosition((long) bundle.getInt(API_POSITION));
-                    }
-                }
-            }
-            focusPlay = true;
         }
 
         coordinatorLayout = findViewById(R.id.coordinatorLayout);
@@ -783,8 +575,6 @@ public class PlayerActivity extends Activity {
             });
         }
 
-        playerListener = new PlayerListener();
-
         mBrightnessControl = new BrightnessControl(this);
         if (mPrefs.brightness >= 0) {
             mBrightnessControl.currentBrightnessLevel = mPrefs.brightness;
@@ -831,23 +621,6 @@ public class PlayerActivity extends Activity {
         // Frame mode list (fit / crop / stretch), one more "down" from the audio track list.
         modeRow = playerView.findViewById(R.id.mode_row);
         modeContainer = playerView.findViewById(R.id.mode_container);
-
-        // Episode navigation row: shown only for a Just+ playlist (i.e. a Lampa series).
-        episodeLabelView = playerView.findViewById(R.id.episode_label);
-        episodePrevButton = playerView.findViewById(R.id.episode_prev);
-        episodeNextButton = playerView.findViewById(R.id.episode_next);
-        View episodeRow = playerView.findViewById(R.id.episode_row);
-        if (episodePrevButton != null) {
-            episodePrevButton.setOnClickListener(v -> switchEpisode(playlistIndex - 1));
-        }
-        if (episodeNextButton != null) {
-            episodeNextButton.setOnClickListener(v -> switchEpisode(playlistIndex + 1));
-        }
-        if (episodeRow != null) {
-            episodeRow.setVisibility(playlistMode && playlistItems != null && playlistItems.size() > 1
-                    ? View.VISIBLE : View.GONE);
-        }
-        updateEpisodeUi();
 
         // controls.addView(exoSubtitle);
         // controls.addView(buttonAspectRatio);
@@ -912,11 +685,7 @@ public class PlayerActivity extends Activity {
                     if (modeRow != null) {
                         modeRow.setVisibility(View.GONE);
                     }
-                    View episodeRowReset = playerView.findViewById(R.id.episode_row);
-                    if (episodeRowReset != null) {
-                        episodeRowReset.setVisibility(View.GONE);
-                    }
-                    applyControlZone(playlistMode && playlistItems != null && playlistItems.size() > 1);
+                    applyControlZone();
                     startKnobFrames();
                     resetIdleHide();
                     startKnobFrames();
@@ -938,7 +707,7 @@ public class PlayerActivity extends Activity {
                 }
 
                 if (controllerVisible && playerView.isControllerFullyVisible()) {
-                    if (mPrefs.firstRun) {
+                    if (mPrefs.firstRun && buttonOpen.isShown()) {
                         TapTargetView.showFor(PlayerActivity.this,
                                 TapTarget.forView(buttonOpen, getString(R.string.onboarding_open_title), getString(R.string.onboarding_open_description))
                                         .outerCircleColor(R.color.green)
@@ -989,6 +758,15 @@ public class PlayerActivity extends Activity {
             }
         });
 
+        if (!openIntent(getIntent())) {
+            // Launcher / subtitle-only launch can reopen the most recent local item.
+            session = new PlaybackSession(null, mPrefs.mediaUri == null ? 0 : mPrefs.getPosition());
+        }
+        if (savedInstanceState != null && mPrefs.mediaUri != null
+                && mPrefs.mediaUri.toString().equals(savedInstanceState.getString(STATE_URI))) {
+            session.positionMs = savedInstanceState.getLong(STATE_POSITION, session.positionMs);
+            resumePlayWhenReady = savedInstanceState.getBoolean(STATE_PLAYING);
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             if (useMediaStore()) {
                 Utils.scanMediaStorage(this);
@@ -1007,13 +785,9 @@ public class PlayerActivity extends Activity {
             playerView.removeCallbacks(barsHider);
             Utils.toggleSystemUi(this, playerView, true);
         }
-        if (getIntent().getBooleanExtra("demo_end", false)) {
-            // Debug: `--ez demo_end true` exercises the end-of-episode hand-over to Lampa.
-            playerView.postDelayed(this::scheduleCompletion, 8000);
-        }
         initializePlayer();
         updateButtonRotation();
-        if (getIntent().getBooleanExtra("demo_update", false)) {
+        if (BuildConfig.DEBUG && getIntent().getBooleanExtra("demo_update", false)) {
             getIntent().removeExtra("demo_update");
             playerView.post(this::showDemoUpdate);
         }
@@ -1084,21 +858,21 @@ public class PlayerActivity extends Activity {
             controlZone = 2;
             audioZoneIndex = 0;
         }
-        applyControlZone(playlistMode && playlistItems != null && playlistItems.size() > 1);
+        applyControlZone();
         resetIdleHide();
     }
 
+    @Override
     public void onResume() {
         super.onResume();
-        pausedReportSent = false;
         restorePlayStateAllowed = true;
         if (isTvBox && Build.VERSION.SDK_INT >= 31) {
             updateSubtitleStyle(this);
         }
         if (pendingUpdate != null) {
             final UpdateChecker.UpdateInfo info = pendingUpdate;
+            pendingUpdate = null;
             if (UpdateChecker.canInstall(this)) {
-                pendingUpdate = null;
                 startUpdateDownload(info);
             }
         }
@@ -1107,27 +881,34 @@ public class PlayerActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
-        if (!pausedReportSent && !delegatedToLampa) {
-            pausedReportSent = true;
-            sendPlaylistReport("user");
-        }
+        // Temporary loss of focus (e.g. a system overlay) must not wake Lampa.
         savePlayer();
     }
 
     @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (mPrefs.mediaUri != null && !session.completed) {
+            captureProgress();
+            outState.putString(STATE_URI, mPrefs.mediaUri.toString());
+            outState.putLong(STATE_POSITION, session.positionMs);
+            outState.putBoolean(STATE_PLAYING, wantsPlayback());
+        }
+    }
 
+    @Override
     public void onStop() {
         super.onStop();
         alive = false;
-        if (!delegatedToLampa && !pausedReportSent) {
-            pausedReportSent = true;
-            sendPlaylistReport("user");
+        if (!isFinishing() && !isChangingConfigurations() && pendingUpdate == null && !isInPip()) {
+            sendPlaylistReport(false);
         }
+        if (session.completed && !isFinishing()) finish();
         if (Build.VERSION.SDK_INT >= 31) {
             playerView.removeCallbacks(barsHider);
         }
         playerView.setCustomErrorMessage(null);
-        releasePlayer(false);
+        releasePlayer(true);
     }
 
 
@@ -1140,25 +921,16 @@ public class PlayerActivity extends Activity {
 
     @Override
     public void finish() {
-        if (intentReturnResult) {
-            Intent intent = new Intent("com.mxtech.intent.result.VIEW");
-            intent.putExtra(API_END_BY, playbackFinished ? "playback_completion" : "user");
+        captureProgress();
+        sendPlaylistReport(false);
+        if (!session.hasPlaylist() && session.request != null && session.request.returnResult) {
+            Intent result = new Intent("com.mxtech.intent.result.VIEW");
+            result.putExtra(API_END_BY, playbackFinished ? "playback_completion" : "user");
             if (!playbackFinished) {
-                if (player != null) {
-                    long duration = player.getDuration();
-                    if (duration != C.TIME_UNSET) {
-                        intent.putExtra(API_DURATION, (int) player.getDuration());
-                    }
-                    if (player.isCurrentMediaItemSeekable()) {
-                        if (mPrefs.persistentMode) {
-                            intent.putExtra(API_POSITION, (int) mPrefs.nonPersitentPosition);
-                        } else {
-                            intent.putExtra(API_POSITION, (int) player.getCurrentPosition());
-                        }
-                    }
-                }
+                if (session.durationMs > 0) result.putExtra(API_DURATION, (int) session.durationMs);
+                result.putExtra(API_POSITION, (int) session.positionMs);
             }
-            setResult(Activity.RESULT_OK, intent);
+            setResult(RESULT_OK, result);
         }
 
         super.finish();
@@ -1167,41 +939,80 @@ public class PlayerActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (intent != null) openIntent(intent);
+    }
 
-        if (intent != null) {
-            final String action = intent.getAction();
-            final String type = intent.getType();
-            final Uri uri = intent.getData();
+    /** The same parser owns cold launches and subsequent deliveries to this singleTask Activity. */
+    private boolean openIntent(Intent intent) {
+        if ("com.brouken.player.action.SHORTCUT_VIDEOS".equals(intent.getAction())) {
+            openFile(Utils.getMoviesFolderUri());
+            return false;
+        }
+        final PlaybackRequest request;
+        try {
+            request = PlaybackRequest.parse(intent);
+        } catch (RuntimeException badExtras) {
+            android.util.Log.w("JustLampa", "Invalid playback request");
+            return false;
+        }
+        if (request == null) return false;
+        if (request.item == null && SubtitleUtils.isSubtitle(request.uri, request.type)) {
+            if (alive) releasePlayer();
+            handleSubtitles(request.uri);
+            if (alive) initializePlayer();
+            return false;
+        }
 
-            if (Intent.ACTION_VIEW.equals(action) && uri != null) {
-                if (SubtitleUtils.isSubtitle(uri, type)) {
-                    handleSubtitles(uri);
-                } else {
-                    mPrefs.updateMedia(this, uri, type);
-                    searchSubtitles();
-                }
-                focusPlay = true;
-                if (getIntent().getBooleanExtra("demo_end", false)) {
-            // Debug: `--ez demo_end true` exercises the end-of-episode hand-over to Lampa.
-            playerView.postDelayed(this::scheduleCompletion, 8000);
+        if (alive) {
+            sendPlaylistReport(false);
+            releasePlayer();
         }
-        initializePlayer();
-            } else if (Intent.ACTION_SEND.equals(action) && "text/plain".equals(type)) {
-                String text = intent.getStringExtra(Intent.EXTRA_TEXT);
-                if (text != null) {
-                    final Uri parsedUri = Uri.parse(text);
-                    if (parsedUri.isAbsolute()) {
-                        mPrefs.updateMedia(this, parsedUri, null);
-                        focusPlay = true;
-                        if (getIntent().getBooleanExtra("demo_end", false)) {
-            // Debug: `--ez demo_end true` exercises the end-of-episode hand-over to Lampa.
-            playerView.postDelayed(this::scheduleCompletion, 8000);
-        }
-        initializePlayer();
-                    }
-                }
+        setIntent(intent);
+        beginMedia(request, request.uri, request.type);
+        Parcelable[] enabled = intent.getParcelableArrayExtra(API_SUBS_ENABLE);
+        Uri defaultSub = enabled != null && enabled.length > 0 && enabled[0] instanceof Uri
+                ? (Uri) enabled[0] : null;
+        Parcelable[] subs = intent.getParcelableArrayExtra(API_SUBS);
+        String[] names = intent.getStringArrayExtra(API_SUBS_NAME);
+        if (subs != null) {
+            for (int i = 0; i < subs.length; i++) {
+                if (!(subs[i] instanceof Uri)) continue;
+                Uri sub = (Uri) subs[i];
+                String name = names != null && i < names.length ? names[i] : null;
+                apiSubs.add(SubtitleUtils.buildSubtitle(this, sub, name, sub.equals(defaultSub)));
             }
         }
+        if (apiSubs.isEmpty()) searchSubtitles();
+        if (alive) initializePlayer();
+        return true;
+    }
+
+    void openLocalMedia(Uri uri, String type) {
+        sendPlaylistReport(false);
+        beginMedia(null, uri, type);
+    }
+
+    private void beginMedia(PlaybackRequest request, Uri uri, String type) {
+        cancelSubtitleSearch();
+        cancelEpisodeLookup();
+        setResult(RESULT_CANCELED, null);
+        apiAccess = request != null && request.apiAccess;
+        apiTitle = request == null ? null : request.apiTitle;
+        playlistTitle = request == null ? null : request.playlistTitle;
+        episodeInfo = request == null ? null : request.item;
+        apiSubs.clear();
+        mPrefs.setPersistent(!apiAccess);
+        mPrefs.updateMedia(this, uri, type);
+        session = new PlaybackSession(request, mPrefs.getPosition());
+        playbackFinished = false;
+        restorePlayState = false;
+        resumePlayWhenReady = null;
+        errorToShow = null;
+        if (snackbar != null) snackbar.dismiss();
+        isScrubbing = false;
+        controlZone = 0;
+        audioZoneIndex = 0;
+        focusPlay = true;
     }
 
     @SuppressLint("GestureBackNavigation")
@@ -1218,6 +1029,7 @@ public class PlayerActivity extends Activity {
                     return true;
                 }
                 if (keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE) {
+                    play = false;
                     player.pause();
                 } else if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY) {
                     player.play();
@@ -1347,17 +1159,8 @@ public class PlayerActivity extends Activity {
         if (event.getAction() == KeyEvent.ACTION_DOWN && controllerVisible) {
             final int audioKeyCode = event.getKeyCode();
             resetIdleHide();
-            final View episodeRowView = playerView != null
-                    ? playerView.findViewById(R.id.episode_row) : null;
-            final boolean episodesExist = episodeRowView != null && playlistMode
-                    && playlistItems != null && playlistItems.size() > 1;
-            final boolean audioVisible = audioTracksRow != null
-                    && audioTracksRow.getVisibility() == View.VISIBLE;
-            android.util.Log.i("JustLampa", "dpad down: controller=" + controllerVisible
-                    + " episodes=" + episodesExist + " focused=" + EpisodeRowFocused(episodeRowView, episodePrevButton, episodeNextButton)
-                    + " audio=" + audioVisible);
             if (audioKeyCode == KeyEvent.KEYCODE_DPAD_CENTER || audioKeyCode == KeyEvent.KEYCODE_ENTER) {
-                playZoneAction(episodesExist);
+                playZoneAction();
                 return true;
             }
             if (audioKeyCode == KeyEvent.KEYCODE_DPAD_LEFT || audioKeyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
@@ -1413,7 +1216,7 @@ public class PlayerActivity extends Activity {
                 } else if (controlZone == 3) {
                     modeZoneIndex = currentResizeModeIndex();
                 }
-                applyControlZone(episodesExist);
+                applyControlZone();
                 return true;
             } else if (audioKeyCode == KeyEvent.KEYCODE_DPAD_UP) {
                 if (controlZone <= 0) {
@@ -1422,8 +1225,9 @@ public class PlayerActivity extends Activity {
                     return true;
                 }
                 controlZone--;
-                applyControlZone(episodesExist);
-                return true;            }
+                applyControlZone();
+                return true;
+            }
         }
         if (isScaling) {
             final int keyCode = event.getKeyCode();
@@ -1536,14 +1340,6 @@ public class PlayerActivity extends Activity {
         }
     }
 
-    void resetApiAccess() {
-        apiAccess = false;
-        apiAccessPartial = false;
-        apiTitle = null;
-        apiSubs.clear();
-        mPrefs.setPersistent(true);
-    }
-
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         try {
@@ -1561,8 +1357,6 @@ public class PlayerActivity extends Activity {
 
         if (requestCode == REQUEST_CHOOSER_VIDEO || requestCode == REQUEST_CHOOSER_VIDEO_MEDIASTORE) {
             if (resultCode == RESULT_OK) {
-                resetApiAccess();
-                restorePlayState = false;
 
                 final Uri uri = data.getData();
 
@@ -1594,8 +1388,7 @@ public class PlayerActivity extends Activity {
                     }
                 }
 
-                mPrefs.setPersistent(true);
-                mPrefs.updateMedia(this, uri, data.getType());
+                openLocalMedia(uri, data.getType());
 
                 if (requestCode == REQUEST_CHOOSER_VIDEO) {
                     searchSubtitles();
@@ -1637,15 +1430,13 @@ public class PlayerActivity extends Activity {
         // Init here because onStart won't follow when app was only paused when file chooser was shown
         // (for example pop-up file chooser on tablets)
         if (resultCode == RESULT_OK && alive) {
-            if (getIntent().getBooleanExtra("demo_end", false)) {
-            // Debug: `--ez demo_end true` exercises the end-of-episode hand-over to Lampa.
-            playerView.postDelayed(this::scheduleCompletion, 8000);
-        }
-        initializePlayer();
+            initializePlayer();
         }
     }
 
     private void handleSubtitles(Uri uri) {
+        cancelSubtitleSearch();
+        apiSubs.clear();
         // Convert subtitles to UTF-8 if necessary
         SubtitleUtils.clearCache(this);
         uri = Utils.convertToUTF(this, uri);
@@ -1655,19 +1446,10 @@ public class PlayerActivity extends Activity {
     public void initializePlayer() {
         audioMemoryChecked = false;
         audioMemoryApplied = false;
-        if (pendingStartPositionMs > 0) {
-            mPrefs.updatePosition(pendingStartPositionMs);
-            pendingStartPositionMs = -1;
-        }
         boolean isNetworkUri = Utils.isSupportedNetworkUri(mPrefs.mediaUri);
         haveMedia = mPrefs.mediaUri != null;
-
-        if (player != null) {
-            player.removeListener(playerListener);
-            player.clearMediaItems();
-            player.release();
-            player = null;
-        }
+        if (player != null) releasePlayer(false);
+        playerListener = new PlayerListener();
 
         trackSelector = new DefaultTrackSelector(this);
         trackSelector.setParameters(trackSelector.buildUponParameters()
@@ -1781,7 +1563,8 @@ public class PlayerActivity extends Activity {
 
         if (haveMedia && isNetworkUri) {
             if (mPrefs.mediaUri.getScheme().toLowerCase().startsWith("http")) {
-                HashMap<String, String> headers = new HashMap<>(httpHeaders);
+                HashMap<String, String> headers = new HashMap<>();
+                if (session.request != null) headers.putAll(session.request.headers);
                 String userInfo = mPrefs.mediaUri.getUserInfo();
                 if (userInfo != null && userInfo.length() > 0 && userInfo.contains(":")) {
                     headers.put("Authorization", "Basic " + Base64.encodeToString(userInfo.getBytes(), Base64.NO_WRAP));
@@ -1869,7 +1652,7 @@ public class PlayerActivity extends Activity {
                 MediaItem.SubtitleConfiguration subtitle = SubtitleUtils.buildSubtitle(this, mPrefs.subtitleUri, null, true);
                 mediaItemBuilder.setSubtitleConfigurations(Collections.singletonList(subtitle));
             }
-            player.setMediaItem(mediaItemBuilder.build(), mPrefs.getPosition());
+            player.setMediaItem(mediaItemBuilder.build(), session.positionMs);
 
             try {
                 if (loudnessEnhancer != null) {
@@ -1886,13 +1669,12 @@ public class PlayerActivity extends Activity {
 
             updateLoading(true);
 
-            if (mPrefs.getPosition() == 0L || apiAccess || apiAccessPartial || playlistMode) {
-                // Launched by Lampa (playlist): always start playing, even when resuming.
-                play = true;
-            }
-
-            if (playlistMode && playlistItems != null && playlistItems.size() > 0) {
+            play = resumePlayWhenReady != null ? resumePlayWhenReady
+                    : session.positionMs == 0 || apiAccess || apiTitle != null || session.hasPlaylist();
+            resumePlayWhenReady = null;
+            if (session.hasPlaylist()) {
                 updateEpisodeUi();
+                lookupEpisodeIfNeeded();
             } else if (apiTitle != null) {
                 titleView.setText(apiTitle);
             } else {
@@ -1906,7 +1688,7 @@ public class PlayerActivity extends Activity {
 
             ((DoubleTapPlayerView)playerView).setDoubleTapEnabled(true);
 
-            if (!apiAccess) {
+            if (!apiAccess && !isNetworkUri) {
                 if (nextUriThread != null) {
                     nextUriThread.interrupt();
                 }
@@ -1929,11 +1711,10 @@ public class PlayerActivity extends Activity {
         player.addListener(playerListener);
         player.prepare();
 
-        if (restorePlayState) {
-            restorePlayState = false;
-            playerView.showController();
-            playerView.setControllerShowTimeoutMs(PlayerActivity.CONTROLLER_TIMEOUT);
-            player.setPlayWhenReady(true);
+        if (BuildConfig.DEBUG && getIntent().getBooleanExtra("demo_end", false)) {
+            getIntent().removeExtra("demo_end");
+            demoEnd = this::scheduleCompletion;
+            playerView.postDelayed(demoEnd, 8000);
         }
     }
 
@@ -2180,15 +1961,25 @@ public class PlayerActivity extends Activity {
         });
     }
 
+    private boolean wantsPlayback() {
+        if (player == null) return Boolean.TRUE.equals(resumePlayWhenReady);
+        return play || player.getPlayWhenReady();
+    }
+
+    private void captureProgress() {
+        if (player == null || player.getCurrentMediaItem() == null) return;
+        session.capture(player.getCurrentPosition(), player.getDuration());
+    }
+
     private void savePlayer() {
+        captureProgress();
         if (player != null) {
             mPrefs.updateBrightness(mBrightnessControl.currentBrightnessLevel);
             mPrefs.updateOrientation();
 
             if (haveMedia) {
-                // Prevent overwriting temporarily inaccessible media position
-                if (player.isCurrentMediaItemSeekable()) {
-                    mPrefs.updatePosition(player.getCurrentPosition());
+                if (player.isCurrentMediaItemSeekable() || session.recovering || session.completed) {
+                    mPrefs.updatePosition(session.completed ? 0 : session.positionMs);
                 }
                 mPrefs.updateMeta(getSelectedTrack(C.TRACK_TYPE_AUDIO),
                         getSelectedTrack(C.TRACK_TYPE_TEXT),
@@ -2204,25 +1995,49 @@ public class PlayerActivity extends Activity {
     }
 
     public void releasePlayer(boolean save) {
-        if (save) {
-            savePlayer();
+        if (save) savePlayer();
+        cancelPendingRetry();
+        cancelEpisodeLookup();
+        if (demoEnd != null) playerView.removeCallbacks(demoEnd);
+        if (pendingClose != null) playerView.removeCallbacks(pendingClose);
+        playerView.removeCallbacks(videoSurfaceRecreateRunnable);
+        playerView.removeCallbacks(playerView.textClearRunnable);
+        playerView.setCustomErrorMessage(null);
+        if (sourceErrorDialog != null) {
+            sourceErrorDialog.dismiss();
+            sourceErrorDialog = null;
+        }
+        if (formatNotice != null) {
+            coordinatorLayout.removeView(formatNotice);
+            formatNotice = null;
+        }
+        formatNoticeShown = false;
+        if (nextUriThread != null) nextUriThread.interrupt();
+        if (frameRateSwitchThread != null) {
+            frameRateSwitchThread.interrupt();
+            frameRateSwitchThread = null;
+        }
+        if (displayManager != null && displayListener != null) {
+            displayManager.unregisterDisplayListener(displayListener);
+            displayListener = null;
+            displayManager = null;
         }
 
         if (player != null) {
             notifyAudioSessionUpdate(false);
 
-//            mediaSession.setActive(false);
             if (mediaSession != null) {
                 mediaSession.release();
+                mediaSession = null;
             }
-
-            if (player.isPlaying() && restorePlayStateAllowed) {
-                restorePlayState = true;
-            }
+            if (restorePlayStateAllowed) resumePlayWhenReady = wantsPlayback();
+            play = false;
+            restorePlayState = false;
             player.removeListener(playerListener);
-            player.clearMediaItems();
+            playerView.setPlayer(null);
             player.release();
             player = null;
+            playerView.restorePlayerSurface();
         }
         titleView.setVisibility(View.GONE);
         updateButtons(false);
@@ -2230,12 +2045,11 @@ public class PlayerActivity extends Activity {
     }
 
     private static final long LARGE_SEEK_MS = 30000;
-    private View currentVideoSurfaceView;
 
     private final Runnable videoSurfaceRecreateRunnable = new Runnable() {
         @Override
         public void run() {
-            recreateVideoSurface();
+            if (alive && !session.completed) playerView.recreateVideoSurface();
         }
     };
 
@@ -2244,63 +2058,7 @@ public class PlayerActivity extends Activity {
         playerView.postDelayed(videoSurfaceRecreateRunnable, 300);
     }
 
-    // The TV's PQ engine gets stuck dropping ~2/3 of frames after a big seek and only recovers
-    // when the video pipeline (surface) is recreated. Recreating the surface automatically gives
-    // the same effect as restarting the video, without re-opening the stream.
-    private void recreateVideoSurface() {
-        try {
-            if (currentVideoSurfaceView == null) {
-                currentVideoSurfaceView = playerView.getVideoSurfaceView();
-            }
-            final View old = currentVideoSurfaceView;
-            if (old == null || !(old.getParent() instanceof ViewGroup)) {
-                return;
-            }
-            final ViewGroup parent = (ViewGroup) old.getParent();
-            final int index = parent.indexOfChild(old);
-            final ViewGroup.LayoutParams lp = old.getLayoutParams();
-            if (player != null) {
-                player.setVideoSurface(null);
-            }
-            parent.removeView(old);
-            if (old instanceof android.view.TextureView) {
-                final android.view.TextureView tv = new android.view.TextureView(this);
-                tv.setLayoutParams(lp != null ? lp : new ViewGroup.LayoutParams(-1, -1));
-                parent.addView(tv, Math.min(index, parent.getChildCount()));
-                currentVideoSurfaceView = tv;
-                tv.setSurfaceTextureListener(new android.view.TextureView.SurfaceTextureListener() {
-                    @Override public void onSurfaceTextureAvailable(android.graphics.SurfaceTexture st, int w, int h) {
-                        if (player != null) player.setVideoSurface(new android.view.Surface(st));
-                        android.util.Log.i("JustPCM", "video surface re-created after large seek (texture)");
-                    }
-                    @Override public void onSurfaceTextureSizeChanged(android.graphics.SurfaceTexture st, int w, int h) {}
-                    @Override public boolean onSurfaceTextureDestroyed(android.graphics.SurfaceTexture st) { return true; }
-                    @Override public void onSurfaceTextureUpdated(android.graphics.SurfaceTexture st) {}
-                });
-            } else {
-                final android.view.SurfaceView sv = new android.view.SurfaceView(this);
-                sv.setLayoutParams(lp != null ? lp : new ViewGroup.LayoutParams(-1, -1));
-                parent.addView(sv, Math.min(index, parent.getChildCount()));
-                currentVideoSurfaceView = sv;
-                sv.getHolder().addCallback(new android.view.SurfaceHolder.Callback() {
-                    @Override public void surfaceCreated(android.view.SurfaceHolder holder) {
-                        if (player != null) player.setVideoSurface(holder.getSurface());
-                        android.util.Log.i("JustPCM", "video surface re-created after large seek");
-                    }
-                    @Override public void surfaceChanged(android.view.SurfaceHolder holder, int format, int width, int height) {}
-                    @Override public void surfaceDestroyed(android.view.SurfaceHolder holder) {}
-                });
-            }
-        } catch (Throwable t) {
-            android.util.Log.w("JustPCM", "recreateVideoSurface failed", t);
-        }
-    }
-
-    // The streaming server behind Lampa's torrent links exposes files as /stream?link=..&index=N.
-    // A HEAD request answers with an ETag holding the hex-encoded file name, e.g.
-    // ".../Severance.S01E01.Good.News.About.Hell...mkv", so the episode list can be rebuilt when
-    // Lampa hands over a single item only.
-    private volatile boolean episodeScanRunning = false;
+    // Only the launched episode is playable. Supplement its label without replacing Lampa's list.
 
     private static byte[] hexToBytes(String hex) {
         int len = hex.length();
@@ -2312,107 +2070,56 @@ public class PlayerActivity extends Activity {
         return out;
     }
 
-    private void maybeScanEpisodes(final Uri dataUri) {
-        if (dataUri == null || episodeScanRunning) {
-            return;
+    private void cancelEpisodeLookup() {
+        if (episodeLookup != null) {
+            episodeLookup.interrupt();
+            episodeLookup = null;
         }
-        final String url = dataUri.toString();
-        if (!url.contains("/stream") || !url.contains("link=") || !url.contains("index=")) {
-            return;
-        }
-        episodeScanRunning = true;
-        new Thread(() -> {
-            try {
-                final java.util.regex.Matcher idx = java.util.regex.Pattern
-                        .compile("([?&])index=(\\d+)").matcher(url);
-                if (!idx.find()) {
-                    return;
-                }
-                final String base = url.substring(0, idx.start(2)) + "%d" + url.substring(idx.end(2));
-                final java.util.regex.Pattern namePattern = java.util.regex.Pattern
-                        .compile("(?i)S(\\d{1,2})[ ._-]?E(\\d{1,3})");
-                final ArrayList<Bundle> found = new ArrayList<>();
-                int misses = 0;
-                for (int i = 1; i <= 40 && misses < 5; i++) {
-                    final String itemUrl = String.format(base, i);
-                    long length = -1;
-                    String etag = null;
-                    java.net.HttpURLConnection connection = null;
-                    try {
-                        connection = (java.net.HttpURLConnection) new java.net.URL(itemUrl).openConnection();
-                        connection.setRequestMethod("HEAD");
-                        connection.setConnectTimeout(4000);
-                        connection.setReadTimeout(4000);
-                        connection.setRequestProperty("User-Agent", "LampaPlayer");
-                        if (connection.getResponseCode() == 200) {
-                            length = connection.getContentLengthLong();
-                            etag = connection.getHeaderField("ETag");
-                        }
-                    } catch (Throwable ignored) {
-                    } finally {
-                        if (connection != null) {
-                            connection.disconnect();
-                        }
-                    }
-                    if (length > 0 && etag != null) {
-                        misses = 0;
-                        Bundle item = new Bundle();
-                        item.putString("uri", itemUrl);
-                        try {
-                            String name = new String(hexToBytes(etag.trim().replace("\"", "")),
-                                    java.nio.charset.StandardCharsets.UTF_8);
-                            java.util.regex.Matcher nameMatch = namePattern.matcher(name);
-                            if (nameMatch.find()) {
-                                item.putString("episode_title", "S" + nameMatch.group(1) + "E" + nameMatch.group(2));
-                                item.putInt("season", Integer.parseInt(nameMatch.group(1)));
-                                item.putInt("episode", Integer.parseInt(nameMatch.group(2)));
-                            }
-                        } catch (Throwable ignored) {
-                        }
-                        if (item.getString("episode_title") == null) {
-                            item.putString("episode_title", "Серия " + i);
-                        }
-                        found.add(item);
-                    } else {
-                        misses++;
-                    }
-                }
-                if (found.size() > 1) {
-                    playerView.post(() -> {
-                        playlistItems = found;
-                        playlistMode = true;
-                        playlistIndex = 0;
-                        for (int i = 0; i < found.size(); i++) {
-                            if (url.equals(found.get(i).getString("uri"))) {
-                                playlistIndex = i;
-                                break;
-                            }
-                        }
-                        if (lampaEpisodeTitle != null && lampaSeason > 0 && lampaEpisode > 0) {
-                            for (Bundle discovered : found) {
-                                if (discovered.getInt("season", -1) == lampaSeason
-                                        && discovered.getInt("episode", -1) == lampaEpisode) {
-                                    discovered.putString("episode_title", lampaEpisodeTitle);
-                                    break;
-                                }
-                            }
-                        }
-                        updateEpisodeUi();
-                        android.util.Log.i("JustLampa", "episodes discovered: " + found.size());
-                    });
-                }
-            } catch (Throwable t) {
-                android.util.Log.w("JustLampa", "episode scan failed", t);
-            } finally {
-                episodeScanRunning = false;
-            }
-        }, "episode-scan").start();
     }
 
-    private boolean EpisodeRowFocused(View episodeRowView, View prev, View next) {
-        View focus = episodeRowView.findFocus();
-        return focus != null && (focus == prev || focus == next);
+    private void lookupEpisodeIfNeeded() {
+        if (episodeInfo == null || (episodeInfo.getInt("season", -1) > 0
+                && episodeInfo.getInt("episode", -1) > 0)) return;
+        final PlaybackSession owner = session;
+        final Uri uri = owner.request.uri;
+        if (!("http".equals(uri.getScheme()) || "https".equals(uri.getScheme()))
+                || uri.getPath() == null || !uri.getPath().contains("/stream")
+                || uri.getQueryParameter("link") == null || uri.getQueryParameter("index") == null) return;
+        episodeLookup = new Thread(() -> {
+            java.net.HttpURLConnection connection = null;
+            try {
+                connection = (java.net.HttpURLConnection) new java.net.URL(uri.toString()).openConnection();
+                connection.setRequestMethod("HEAD");
+                connection.setConnectTimeout(4000);
+                connection.setReadTimeout(4000);
+                connection.setRequestProperty("User-Agent", "LampaPlayer");
+                if (connection.getResponseCode() != 200) return;
+                String etag = connection.getHeaderField("ETag");
+                if (etag == null) return;
+                String name = new String(hexToBytes(etag.trim().replace("\"", "")),
+                        java.nio.charset.StandardCharsets.UTF_8);
+                java.util.regex.Matcher match = java.util.regex.Pattern
+                        .compile("(?i)(?:S(\\d{1,2})[ ._-]?E|\\b(\\d{1,2})x)(\\d{1,3})").matcher(name);
+                if (!match.find()) return;
+                int season = Integer.parseInt(match.group(1) != null ? match.group(1) : match.group(2));
+                int episode = Integer.parseInt(match.group(3));
+                Thread worker = Thread.currentThread();
+                runOnUiThread(() -> {
+                    if (episodeLookup != worker || session != owner || session.completed) return;
+                    episodeInfo = new Bundle(owner.request.item);
+                    if (episodeInfo.getInt("season", -1) <= 0) episodeInfo.putInt("season", season);
+                    if (episodeInfo.getInt("episode", -1) <= 0) episodeInfo.putInt("episode", episode);
+                    updateEpisodeUi();
+                });
+            } catch (java.io.IOException | RuntimeException ignored) {
+                // Optional metadata. Keep the original label on failure.
+            } finally {
+                if (connection != null) connection.disconnect();
+            }
+        }, "episode-metadata");
+        episodeLookup.start();
     }
+
     private void resetIdleHide() {
         if (playerView == null) {
             return;
@@ -2467,14 +2174,10 @@ public class PlayerActivity extends Activity {
             frameButton.setImageResource(R.drawable.ic_aspect_ratio_24dp);
         }
     }
-    private void applyControlZone(boolean episodesExist) {
+    private void applyControlZone() {
         playerView.setControllerShowTimeoutMs(-1);
         final View playPause = findViewById(R.id.exo_play_pause);
         final View timeline = playerView.findViewById(R.id.timeline_container);
-        final View episodeRowView = playerView.findViewById(R.id.episode_row);
-        if (episodeRowView != null) {
-            episodeRowView.setVisibility(View.GONE);
-        }
         if (playPause != null) {
             playPause.setBackgroundResource(controlZone == 0
                     ? R.drawable.bg_ring_active : R.drawable.bg_ring_idle);
@@ -2707,7 +2410,7 @@ public class PlayerActivity extends Activity {
         return 0;
     }
 
-    private void playZoneAction(boolean episodesExist) {
+    private void playZoneAction() {
         if (controlZone == 0) {
             dispatchPlayPause();
         } else if (controlZone == 3 && modeContainer != null
@@ -2718,29 +2421,9 @@ public class PlayerActivity extends Activity {
             audioTracksContainer.getChildAt(audioZoneIndex).performClick();
         }
     }
-    private Bundle currentPlaylistItem() {
-        if (playlistItems == null || playlistIndex < 0 || playlistIndex >= playlistItems.size()) {
-            return null;
-        }
-        return playlistItems.get(playlistIndex);
-    }
 
     private void updateEpisodeUi() {
-        if (playerView != null) {
-            View row = playerView.findViewById(R.id.episode_row);
-            if (row != null) {
-                // Episode switching was removed from the UI: never show that row again.
-                row.setVisibility(View.GONE);
-            }
-        }
-        if (episodeLabelView == null) {
-            return;
-        }
-        if (!playlistMode || playlistItems == null) {
-            episodeLabelView.setText("");
-            return;
-        }
-        final Bundle item = currentPlaylistItem();
+        final Bundle item = episodeInfo;
         String episodeName = null;
         String prefix = "";
         if (item != null) {
@@ -2766,41 +2449,18 @@ public class PlayerActivity extends Activity {
             // The "name" is just the SxxEyy code again.
             episodeName = null;
         }
-        final String rowText;
-        if (episodeName == null || episodeName.length() == 0) {
-            rowText = shortPrefix;
-        } else if (shortPrefix.isEmpty()) {
-            rowText = episodeName;
-        } else {
-            rowText = shortPrefix + "  ·  " + episodeName;
+        StringBuilder header = new StringBuilder();
+        if (!isBlank(playlistTitle)) header.append(playlistTitle);
+        if (!shortPrefix.isEmpty()) {
+            if (header.length() > 0) header.append("  ·  ");
+            header.append(shortPrefix);
         }
-        episodeLabelView.setText(rowText);
-        if (titleView != null) {
-            final StringBuilder header = new StringBuilder();
-            if (playlistTitle != null && playlistTitle.length() > 0) {
-                header.append(playlistTitle);
-            }
-            if (episodeName != null && episodeName.length() > 0) {
-                if (header.length() > 0) {
-                    header.append("  ·  ");
-                }
-                header.append(episodeName);
-            }
-            if (header.length() == 0) {
-                header.append(shortPrefix);
-            }
-            titleView.setText(header);
-            titleView.setVisibility(header.length() > 0 ? View.VISIBLE : View.GONE);
+        if (!isBlank(episodeName)) {
+            if (header.length() > 0) header.append("  ·  ");
+            header.append(episodeName);
         }
-        if (episodePrevButton != null) {
-            episodePrevButton.setEnabled(playlistIndex > 0);
-            episodePrevButton.setAlpha(playlistIndex > 0 ? 1f : 0.4f);
-        }
-        if (episodeNextButton != null) {
-            boolean hasNext = playlistIndex < playlistItems.size() - 1;
-            episodeNextButton.setEnabled(hasNext);
-            episodeNextButton.setAlpha(hasNext ? 1f : 0.4f);
-        }
+        titleView.setText(header);
+        titleView.setVisibility(header.length() > 0 ? View.VISIBLE : View.GONE);
     }
 
     /** Lampa's placeholder for an episode without a proper name: "Серия 5", "5 серия", "1-4 серия из 10". */
@@ -2818,175 +2478,35 @@ public class PlayerActivity extends Activity {
         return name != null && EPISODE_NUMBER_NAME.matcher(name).matches();
     }
 
-    private void switchEpisode(int index) {
-        if (!playlistMode || playlistItems == null || player == null) {
-            return;
-        }
-        if (index < 0 || index >= playlistItems.size()) {
-            return;
-        }
-
-        try {
-            long position = player.getCurrentPosition();
-            if (currentPlaylistItem() != null) {
-                currentPlaylistItem().putInt("position_sec", (int) (position / 1000));
-            }
-            playlistIndex = index;
-            Bundle item = currentPlaylistItem();
-            String uriString = item != null ? item.getString("uri") : null;
-            if (uriString == null) {
-                return;
-            }
-            long startMs = item.containsKey("position_ms")
-                    ? item.getLong("position_ms", 0)
-                    : item.getInt("position_sec", 0) * 1000L;
-            // Close the previous stream first: the streaming server tolerates one connection at a
-            // time and otherwise answers the next request too late (SocketTimeoutException).
-            player.stop();
-            player.clearMediaItems();
-            audioMemoryChecked = false;
-            audioMemoryApplied = false;
-            player.setMediaItem(MediaItem.fromUri(Uri.parse(uriString)));
-            player.prepare();
-            if (startMs > 0) {
-                player.seekTo(startMs);
-            }
-            player.play();
-            switchRetryPending = true;
-            updateEpisodeUi();
-            View playPause = playerView.findViewById(R.id.exo_play_pause);
-            if (playPause != null) {
-                playPause.requestFocus();
-            }
-            android.util.Log.i("JustLampa", "episode switched to index=" + index + " uri=" + uriString);
-        } catch (Throwable t) {
-            android.util.Log.w("JustLampa", "episode switch failed", t);
-        }
-    }
-
-    private void reportCompletionToLampa() {
-        try {
-            long positionMs = player != null ? Math.max(0, player.getCurrentPosition()) : 0;
-            long durationMs = player != null ? player.getDuration() : 0;
-            final Intent result = new Intent();
-            for (HashMap.Entry<String, String> e : lampaReportExtras.entrySet()) {
-                result.putExtra(e.getKey(), e.getValue());
-            }
-            String uri = null;
-            if (player != null && player.getCurrentMediaItem() != null
-                    && player.getCurrentMediaItem().localConfiguration != null) {
-                uri = String.valueOf(player.getCurrentMediaItem().localConfiguration.uri);
-            }
-            result.putExtra("uri", uri);
-            result.putExtra("index", 0);
-            result.putExtra("position_sec", (int) (positionMs / 1000));
-            result.putExtra("duration_sec", durationMs > 0 ? (int) (durationMs / 1000) : 0);
-            final int durationSec = durationMs > 0 ? (int) (durationMs / 1000) : 0;
-            final int[] positions = new int[Math.max(1, lampaReportSize)];
-            java.util.Arrays.fill(positions, -1);
-            // "next / previous episode" means this one is done for Lampa: mark it watched,
-            // otherwise it keeps "ended=false" and never advances.
-            positions[0] = durationSec > 0 ? durationSec : (int) (positionMs / 1000);
-            result.putExtra("positions_sec", positions);
-            result.putExtra("end_by", "completion");
-            setResult(RESULT_OK, result);
-            playlistResultCallback.send(this, 0, result);
-            delegatedToLampa = true;
-            android.util.Log.i("JustLampa", "switch delegated to Lampa, pos=" + (positionMs / 1000) + "s");
-        } catch (Throwable t) {
-            android.util.Log.w("JustLampa", "delegate report failed", t);
-        }
-        finish();
-    }
-    private boolean completionHandled = false;
-
-    /** End of the episode: tell Lampa it is finished and hand control back to it. */
     private void scheduleCompletion() {
-        if (completionHandled || playerView == null) {
-            return;
-        }
-        completionHandled = true;
+        if (session.completed || playerView == null || isFinishing()) return;
+        playbackFinished = true;
+        cancelPendingRetry();
+        sendPlaylistReport(true);
+        final PlaybackSession owner = session;
         Utils.showText(playerView, getString(R.string.end_of_episode), 2500);
-        playerView.postDelayed(() -> {
-            sendPlaylistReport("completion");
-            // The trailing "user" report from onPause/onStop must not overwrite the completion.
-            pausedReportSent = true;
-            if (player != null) {
-                player.pause();
-            }
-            finish();
-        }, 2500);
+        pendingClose = () -> {
+            if (session == owner && !isFinishing()) finish();
+        };
+        playerView.postDelayed(pendingClose, 2500);
     }
 
-    private void sendPlaylistReport(String endBy) {
-        if (!playlistMode || playlistItems == null) {
-            return;
+    private void sendPlaylistReport(boolean completion) {
+        if (!session.hasPlaylist()) return;
+        captureProgress();
+        Intent result = session.report(completion);
+        if (result == null) return;
+        setResult(RESULT_OK, result);
+        PendingIntent callback = session.request.callback;
+        if (callback != null) {
+            try {
+                callback.send(this, 0, result);
+            } catch (PendingIntent.CanceledException e) {
+                android.util.Log.w("JustLampa", "Playlist callback was cancelled");
+            }
         }
-        try {
-            final Intent result = new Intent();
-            long position = 0;
-            long duration = 0;
-            String uri = null;
-            if (player != null) {
-                position = Math.max(0, player.getCurrentPosition());
-                duration = player.getDuration();
-                if (player.getCurrentMediaItem() != null
-                        && player.getCurrentMediaItem().localConfiguration != null) {
-                    uri = String.valueOf(player.getCurrentMediaItem().localConfiguration.uri);
-                }
-            }
-            if (currentPlaylistItem() != null) {
-                currentPlaylistItem().putInt("position_sec", (int) (position / 1000));
-            }
-            // Lampa's own playlist holds one item (the episode it launched), so the report must
-            // carry exactly that many positions or Lampa drops it ("does not fit the playlist").
-            final int reportSize = Math.max(1, lampaReportSize);
-            final int[] positions = new int[reportSize];
-            java.util.Arrays.fill(positions, -1);
-            int launchedPositionSec = (int) (position / 1000);
-            boolean stillOnLaunchedEpisode = true;
-            if (playlistItems != null && currentPlaylistItem() != null) {
-                final int curSeason = currentPlaylistItem().getInt("season", -1);
-                final int curEpisode = currentPlaylistItem().getInt("episode", -1);
-                stillOnLaunchedEpisode = (lampaSeason <= 0 || lampaEpisode <= 0)
-                        || (curSeason == lampaSeason && curEpisode == lampaEpisode);
-                if (!stillOnLaunchedEpisode) {
-                    launchedPositionSec = -1;
-                    for (Bundle candidate : playlistItems) {
-                        if (candidate.getInt("season", -1) == lampaSeason
-                                && candidate.getInt("episode", -1) == lampaEpisode) {
-                            launchedPositionSec = candidate.getInt("position_sec", -1);
-                            break;
-                        }
-                    }
-                }
-            }
-            if ("completion".equals(endBy) && stillOnLaunchedEpisode && duration > 0) {
-                // Completion must look like "watched to the end" to Lampa, otherwise it keeps
-                // the item half-watched and never offers the next episode properly.
-                launchedPositionSec = (int) (duration / 1000);
-            }
-            positions[0] = launchedPositionSec;
-            for (HashMap.Entry<String, String> e : lampaReportExtras.entrySet()) {
-                result.putExtra(e.getKey(), e.getValue());
-            }
-            result.putExtra("uri", uri);
-            result.putExtra("index", 0);
-            result.putExtra("position_sec", launchedPositionSec);
-            result.putExtra("duration_sec",
-                    stillOnLaunchedEpisode && duration > 0 ? (int) (duration / 1000) : 0);
-            result.putExtra("positions_sec", positions);
-            result.putExtra("end_by", endBy);
-            setResult(RESULT_OK, result);
-            if (playlistResultCallback != null) {
-                playlistResultCallback.send(this, 0, result);
-            }
-            android.util.Log.i("JustLampa", "report end_by=" + endBy + " index=0 callback="
-                    + (playlistResultCallback != null) + " size=" + reportSize
-                    + " pos=" + launchedPositionSec + "s dur=" + result.getIntExtra("duration_sec", 0));
-        } catch (Throwable t) {
-            android.util.Log.w("JustLampa", "report failed", t);
-        }
+        Utils.log("report end_by=" + result.getStringExtra("end_by")
+                + " index=" + result.getIntExtra("index", -1));
     }
 
     private void toggleAudioTracksRow() {
@@ -3083,11 +2603,9 @@ public class PlayerActivity extends Activity {
         }
         final java.util.List<String> keys = audioMemoryKeys();
         TrackMemory.Choice choice = null;
-        String matchedKey = null;
         for (String key : keys) {
             choice = trackMemory.recall(key);
             if (choice != null) {
-                matchedKey = key;
                 break;
             }
         }
@@ -3108,19 +2626,16 @@ public class PlayerActivity extends Activity {
         audioMemoryChecked = true;
         final AudioMatch match = findAudioMatch(tracks, choice);
         if (match == null) {
-            android.util.Log.i("JustLampa", "remembered audio track is not in this file: " + choice);
             return;
         }
         // Already on the wanted voice-over: never re-set the override, the audio sink would be
         // reconfigured for nothing (and on this TV that costs a noticeable pause at start).
         audioMemoryApplied = true;
         if (match.selected) {
-            android.util.Log.i("JustLampa", "audio track already selected: " + choice);
             return;
         }
         trackSelector.setParameters(trackSelector.buildUponParameters()
                 .setOverrideForType(new TrackSelectionOverride(match.group, match.index)));
-        android.util.Log.i("JustLampa", "audio track restored for " + matchedKey + ": " + choice);
     }
 
     private static final class AudioMatch {
@@ -3191,8 +2706,6 @@ public class PlayerActivity extends Activity {
             trackMemory.remember(key, format, index);
         }
         audioMemoryChecked = true;
-        android.util.Log.i("JustLampa", "audio track remembered for " + keys
-                + ": label=" + format.label + " language=" + format.language + " index=" + index);
     }
 
     /**
@@ -3250,8 +2763,93 @@ public class PlayerActivity extends Activity {
         return value == null || value.trim().length() == 0;
     }
 
+    private void cancelPendingRetry() {
+        if (pendingRetry != null) {
+            playerView.removeCallbacks(pendingRetry);
+            pendingRetry = null;
+        }
+    }
+
+    private void retrySource(ExoPlayer owner, boolean fromStart) {
+        if (player != owner || !alive || isFinishing() || session.completed || formatNoticeShown) return;
+        MediaItem item = owner.getCurrentMediaItem();
+        if (item == null) return;
+        if (fromStart) {
+            mPrefs.updatePosition(0);
+        }
+        updateLoading(true);
+        // Keep playWhenReady as it is now, including a Pause pressed during the retry delay.
+        owner.setMediaItem(item, session.positionMs);
+        owner.prepare();
+    }
+
+    private void handleSourceError(PlaybackException error) {
+        cancelPendingRetry();
+        captureProgress();
+        final ExoPlayer owner = player;
+        long delay = session.retryDelayMs(error.errorCode, error.getCause(),
+                Utils.isSupportedNetworkUri(mPrefs.mediaUri));
+        if (delay >= 0) {
+            updateLoading(true);
+            playerView.setCustomErrorMessage(getString(R.string.reconnecting));
+            pendingRetry = new Runnable() {
+                @Override public void run() {
+                    if (pendingRetry != this || player != owner) return;
+                    pendingRetry = null;
+                    if (owner.getPlaybackState() == Player.STATE_IDLE) retrySource(owner, false);
+                }
+            };
+            playerView.postDelayed(pendingRetry, delay);
+            return;
+        }
+
+        updateLoading(false);
+        playerView.setCustomErrorMessage(null);
+        if (sourceErrorDialog != null || isFinishing()) return;
+        int reason;
+        switch (error.errorCode) {
+            case PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT:
+            case PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED:
+                reason = R.string.stream_unreachable;
+                break;
+            case PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS:
+                reason = R.string.stream_unavailable;
+                break;
+            default:
+                reason = R.string.stream_read_error;
+        }
+        final Runnable exit = () -> {
+            if (owner == player) finish();
+        };
+        sourceErrorDialog = showPlayerDialog(getString(R.string.playback_failed), getString(reason),
+                getString(R.string.stream_retry), () -> {
+                    if (owner == player) {
+                        session.manualRetry(false);
+                        retrySource(owner, false);
+                    }
+                }, getString(session.hasPlaylist() ? R.string.back_to_lampa : R.string.close_player),
+                exit, true, () -> {
+                    if (owner == player) sourceErrorDialog = null;
+                }, exit);
+        if (session.positionMs > 0) {
+            if (getResources().getConfiguration().screenWidthDp < 600) {
+                LinearLayout buttons = sourceErrorDialog.findViewById(R.id.player_dialog_buttons);
+                buttons.setOrientation(LinearLayout.VERTICAL);
+            }
+            TextView restart = sourceErrorDialog.findViewById(R.id.player_dialog_restart);
+            restart.setVisibility(View.VISIBLE);
+            restart.setOnFocusChangeListener((v, focused) -> v.setBackgroundResource(
+                    focused ? R.drawable.bg_frame_active : R.drawable.bg_frame_idle));
+            restart.setOnClickListener(v -> {
+                if (owner != player) return;
+                sourceErrorDialog.dismiss();
+                session.manualRetry(true);
+                retrySource(owner, true);
+            });
+        }
+    }
+
     private class PlayerListener implements Player.Listener {
-        private int sourceErrorRetries = 0;
         @Override
         public void onPositionDiscontinuity(Player.PositionInfo oldPosition, Player.PositionInfo newPosition, int reason) {
             if (reason == Player.DISCONTINUITY_REASON_SEEK
@@ -3277,17 +2875,14 @@ public class PlayerActivity extends Activity {
                 return;
             }
             boolean hasVideo = false;
-            boolean unsupportedVideo = false;
             for (Tracks.Group group : tracks.getGroups()) {
                 if (group.getType() != C.TRACK_TYPE_VIDEO) {
                     continue;
                 }
                 hasVideo = true;
-                if (!group.isSupported()) {
-                    unsupportedVideo = true;
-                }
+                if (group.isSupported() || group.isSelected()) return;
             }
-            if (hasVideo && unsupportedVideo) {
+            if (hasVideo) {
                 showUnsupportedFormatNotice();
             }
         }
@@ -3298,18 +2893,11 @@ public class PlayerActivity extends Activity {
             }
             formatNoticeShown = true;
             android.util.Log.i("JustLampa", "unsupported video format, showing notice");
+            cancelPendingRetry();
+            updateLoading(false);
+            play = false;
             silencePlayback();
             showOverlayNotice(getString(R.string.format_unsupported));
-        }
-
-        private void showPlaybackFailedNotice() {
-            if (formatNoticeShown || playerView == null) {
-                return;
-            }
-            formatNoticeShown = true;
-            android.util.Log.i("JustLampa", "playback failed, showing notice");
-            silencePlayback();
-            showOverlayNotice(getString(R.string.playback_failed));
         }
 
         private void silencePlayback() {
@@ -3343,6 +2931,7 @@ public class PlayerActivity extends Activity {
                     android.view.Gravity.CENTER));
             ViewGroup root = PlayerActivity.this.findViewById(R.id.coordinatorLayout);
             if (root != null) {
+                formatNotice = overlay;
                 root.addView(overlay);
             }
         }
@@ -3371,8 +2960,6 @@ public class PlayerActivity extends Activity {
             }
             playerView.setKeepScreenOn(isPlaying);
             if (isPlaying) {
-                switchRetryPending = false;
-                sourceErrorRetries = 0;
                 if (playerView != null) {
                     playerView.setCustomErrorMessage(null);
                 }
@@ -3420,13 +3007,19 @@ public class PlayerActivity extends Activity {
                 }
             }
             setEndControlsVisible(haveMedia && (state == Player.STATE_ENDED || isNearEnd));
-            if (state == Player.STATE_ENDED && playlistMode) {
-                // Auto-next is off on purpose: only the episode launched by Lampa is known to it,
-                // so the next one must be started by Lampa to get a correct timecode.
+            if (state == Player.STATE_ENDED && session.hasPlaylist()) {
                 scheduleCompletion();
+                return;
             }
 
             if (state == Player.STATE_READY) {
+                cancelPendingRetry();
+                if (videoLoading || session.recovering) {
+                    updateLoading(false);
+                    playerView.setCustomErrorMessage(null);
+                }
+                session.ready();
+                if (formatNoticeShown) return;
                 frameRendered = true;
 
                 if (videoLoading) {
@@ -3478,7 +3071,7 @@ public class PlayerActivity extends Activity {
 
                                     @Override
                                     public void onDisplayChanged(int displayId) {
-                                        if (play) {
+                                        if (displayListener == this && play) {
                                             play = false;
                                             displayManager.unregisterDisplayListener(this);
                                             if (player != null) {
@@ -3506,8 +3099,6 @@ public class PlayerActivity extends Activity {
                         }
                     }
 
-                    updateLoading(false);
-
                     if (mPrefs.speed <= 0.99f || mPrefs.speed >= 1.01f) {
                         player.setPlaybackSpeed(mPrefs.speed);
                     }
@@ -3527,7 +3118,7 @@ public class PlayerActivity extends Activity {
 
         @Override
         public void onPlayerError(PlaybackException error) {
-            if (formatNoticeShown) {
+            if (formatNoticeShown || session.completed || player == null || !alive || isFinishing()) {
                 // The format notice is on screen; never retry or resume behind it.
                 return;
             }
@@ -3537,64 +3128,14 @@ public class PlayerActivity extends Activity {
                 showUnsupportedFormatNotice();
                 return;
             }
-            android.util.Log.e("JustLampa", "player error: " + error.getErrorCodeName()
-                    + " / " + error.getMessage());
-            if (switchRetryPending) {
-                switchRetryPending = false;
-                android.util.Log.w("JustLampa", "episode switch failed, retrying: " + error.getMessage());
-                if (playerView != null) {
-                    playerView.postDelayed(() -> {
-                        if (player != null) {
-                            player.prepare();
-                            player.play();
-                        }
-                    }, 2500);
-                }
-                return;
-            }
+            android.util.Log.e("JustLampa", "Player error: " + error.getErrorCodeName());
             if (error instanceof ExoPlaybackException) {
-                final ExoPlaybackException exoPlaybackException = (ExoPlaybackException) error;
-                if (exoPlaybackException.type == ExoPlaybackException.TYPE_SOURCE
-                        && sourceErrorRetries < 5 && player != null) {
-                    // Streaming sources hiccup (CDN timeouts): reconnect from the same position.
-                    sourceErrorRetries++;
-                    final long retryDelay = sourceErrorRetries == 1 ? 300L
-                            : 1500L * (sourceErrorRetries - 1);
-                    final MediaItem failedItem = player.getCurrentMediaItem();
-                    long currentPosition = Math.max(0, player.getCurrentPosition());
-                    if (currentPosition > 0 && !retriedFromStart) {
-                        // A broken container often cannot be opened at a resume position (the
-                        // seek reads past EOF); start over so the tracks can still be parsed.
-                        retriedFromStart = true;
-                        currentPosition = 0;
-                    }
-                    final long retryPosition = currentPosition;
-                    android.util.Log.w("JustLampa", "source error, retry #" + sourceErrorRetries
-                            + " in " + retryDelay + "ms at " + (retryPosition / 1000) + "s");
-                    updateLoading(true);
-                    if (playerView != null) {
-                        playerView.setCustomErrorMessage("Переподключение…");
-                    }
-                    playerView.postDelayed(() -> {
-                        if (player != null && failedItem != null) {
-                            player.setMediaItem(failedItem, retryPosition);
-                            player.prepare();
-                            player.play();
-                        }
-                    }, retryDelay);
-                    return;
-                }
-            }
-            updateLoading(false);
-            if (error instanceof ExoPlaybackException) {
-                final ExoPlaybackException exoPlaybackException = (ExoPlaybackException) error;
+                ExoPlaybackException exoPlaybackException = (ExoPlaybackException) error;
                 if (exoPlaybackException.type == ExoPlaybackException.TYPE_SOURCE) {
-                    // Out of retries: keep the player on screen with a message instead of closing
-                    // silently (the user can still go back).
-                    retriedFromStart = false;
-                    showPlaybackFailedNotice();
+                    handleSourceError(error);
                     return;
                 }
+                updateLoading(false);
                 if (controllerVisible && controllerVisibleFully) {
                     showError(exoPlaybackException);
                 } else {
@@ -3977,7 +3518,21 @@ public class PlayerActivity extends Activity {
         setSubtitleTextSize();
     }
 
+    private void cancelSubtitleSearch() {
+        if (subtitleFinder != null) {
+            subtitleFinder.cancel();
+            subtitleFinder = null;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        cancelSubtitleSearch();
+        super.onDestroy();
+    }
+
     void searchSubtitles() {
+        cancelSubtitleSearch();
         if (mPrefs.mediaUri == null)
             return;
 
@@ -4230,13 +3785,9 @@ public class PlayerActivity extends Activity {
     void skipToNext() {
         if (nextUri != null) {
             releasePlayer();
-            mPrefs.updateMedia(this, nextUri, null);
+            openLocalMedia(nextUri, null);
             searchSubtitles();
-            if (getIntent().getBooleanExtra("demo_end", false)) {
-            // Debug: `--ez demo_end true` exercises the end-of-episode hand-over to Lampa.
-            playerView.postDelayed(this::scheduleCompletion, 8000);
-        }
-        initializePlayer();
+            initializePlayer();
         }
     }
 
